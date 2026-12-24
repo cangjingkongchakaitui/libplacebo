@@ -11,6 +11,8 @@ VAR_PATTERN = re.compile(flags=re.VERBOSE, pattern=r'''
                 (?:float|u?int)         # base type
           | swizzle                     # swizzle mask
           | (?:b|i|u)?vecType           # vector type (for mask)
+          | texSize                     # texture size (for texture)
+          | texFetch                    # texel fetch (for texture)
         )):)?
         (?P<expr>[^{}]+)
       }
@@ -21,11 +23,13 @@ VAR_PATTERN = re.compile(flags=re.VERBOSE, pattern=r'''
 class FmtSpec(object):
     def __init__(self, ctype='ident_t', fmtstr='_%hx',
                  wrap_expr=lambda name, expr: expr,
-                 fmt_expr=lambda name: name):
+                 fmt_expr=lambda name: name,
+                 name=None):
         self.ctype     = ctype
         self.fmtstr    = fmtstr
         self.wrap_expr = wrap_expr
         self.fmt_expr  = fmt_expr
+        self.name      = name
 
     @staticmethod
     def wrap_var(type, dynamic=False):
@@ -33,6 +37,10 @@ class FmtSpec(object):
             return lambda name, expr: f'sh_var_{type}(sh, "{name}", {expr}, true)'
         else:
             return lambda name, expr: f'sh_const_{type}(sh, "{name}", {expr})'
+
+    @staticmethod
+    def wrap_sh(fn):
+        return lambda name, expr: f'{fn}(sh, {expr})'
 
     @staticmethod
     def wrap_fn(fn):
@@ -63,6 +71,10 @@ VAR_TYPES = {
     'ivecType':         FmtSpec(ctype='uint8_t', fmtstr='%s', fmt_expr=FmtSpec.wrap_fn('sh_int_type')),
     'uvecType':         FmtSpec(ctype='uint8_t', fmtstr='%s', fmt_expr=FmtSpec.wrap_fn('sh_uint_type')),
     'vecType':          FmtSpec(ctype='uint8_t', fmtstr='%s', fmt_expr=FmtSpec.wrap_fn('sh_float_type')),
+
+    # texture macros
+    'texSize':          FmtSpec(name='tex_size', wrap_expr=FmtSpec.wrap_sh('sh_tex_size')),
+    'texFetch':         FmtSpec(name='tex_fetch', wrap_expr=FmtSpec.wrap_sh('sh_tex_fetch')),
 }
 
 def stringify(value, strip):
@@ -119,9 +131,9 @@ class GLSLLine(Statement):
         type = match['type']
         name = match['name']
         expr = match['expr'] or name
-        name = name or slugify(expr)
+        fmt  = VAR_TYPES[type or 'ident']
+        name = fmt.name or name or slugify(expr)
 
-        fmt = VAR_TYPES[type or 'ident']
         self.refs.append(fmt.fmt_expr(self.add_var(
             ctype = fmt.ctype,
             expr  = fmt.wrap_expr(name, expr),
@@ -170,6 +182,16 @@ class IfCond(BlockStart):
     def render(self):
         return self.add_brace(f'if ({self.cond})')
 
+# Represents an @else if
+class ElseIf(IfCond):
+    def __init__(self, cond, closing, **kwargs):
+        super().__init__(cond, **kwargs)
+        self.closing = closing
+
+    def render(self):
+        text = '} else ' if self.closing else 'else '
+        return text + super().render()
+
 # Represents an @else
 class Else(BlockStart):
     def __init__(self, closing, **kwargs):
@@ -185,7 +207,11 @@ class ForLoop(BlockStart):
     def __init__(self, var, op, bound, **kwargs):
         super().__init__(**kwargs)
         self.comps = op == ':'
-        self.bound = self.add_var('uint8_t' if self.comps else 'int', expr=bound)
+        inner = re.fullmatch(r'@\s*(?:\((?P<expr>.+)\)|(?P<var>\w+))\s*', bound)
+        if inner:
+            self.bound = inner['expr'] or inner['var']
+        else:
+            self.bound = self.add_var('uint8_t' if self.comps else 'int', expr=bound)
         self.var   = var
         self.op    = op
 
@@ -203,9 +229,9 @@ class ForLoop(BlockStart):
 
 # Represents a @switch block
 class Switch(Statement):
-    def __init__(self, expr, **kwargs):
+    def __init__(self, expr, inner=False, **kwargs):
         super().__init__(**kwargs)
-        self.expr = self.add_var('unsigned', expr=expr)
+        self.expr = expr if inner else self.add_var('unsigned', expr=expr)
 
     def render(self):
         return f'switch ({self.expr}) {{'
@@ -242,6 +268,14 @@ PATTERN_IF  = re.compile(flags=re.VERBOSE, pattern=r'''
 (?P<multiline>{)?\s*            # optional trailing {
 $''')
 
+PATTERN_ELSEIF = re.compile(flags=re.VERBOSE, pattern=r'''
+@\s*(?P<closing>})?\s*          # optional leading }
+else\s+if\s*                    # 'else if'
+(?P<inner>@)?                   # optional leading @
+\((?P<cond>.+)\)\s*             # (condition)
+(?P<multiline>{)?\s*            # optional trailing {
+$''')
+
 PATTERN_ELSE = re.compile(flags=re.VERBOSE, pattern=r'''
 @\s*(?P<closing>})?\s*          # optional leading }
 else\s*                         # 'else'
@@ -258,6 +292,7 @@ $''')
 
 PATTERN_SWITCH = re.compile(flags=re.VERBOSE, pattern=r'''
 @\s*switch\s*                   # '@switch'
+(?P<inner>@)?                   # optional leading @
 \((?P<expr>.+)\)\s*{            # switch expression
 $''')
 
@@ -272,9 +307,10 @@ PATTERN_BRACE   = r'@\s*}\s*$'
 
 PARSERS = {
     PATTERN_IF:         lambda r, **kw: IfCond(r['cond'], inner=r['inner'], multiline=r['multiline'], **kw),
+    PATTERN_ELSEIF:     lambda r, **kw: ElseIf(r['cond'], closing=r['closing'], inner=r['inner'], multiline=r['multiline'], **kw),
     PATTERN_ELSE:       lambda r, **kw: Else(closing=r['closing'], multiline=r['multiline'], **kw),
     PATTERN_FOR:        lambda r, **kw: ForLoop(r['var'], r['op'], r['bound'], multiline=r['multiline'], **kw),
-    PATTERN_SWITCH:     lambda r, **kw: Switch(r['expr'], **kw),
+    PATTERN_SWITCH:     lambda r, **kw: Switch(r['expr'], inner=r['inner'], **kw),
     PATTERN_CASE:       lambda r, **kw: Case(r['label'], **kw),
     PATTERN_BREAK:      lambda _, **kw: Break(**kw),
     PATTERN_DEFAULT:    lambda _, **kw: Default(**kw),

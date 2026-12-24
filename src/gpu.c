@@ -273,7 +273,7 @@ void pl_tex_destroy(pl_gpu gpu, pl_tex *tex)
     *tex = NULL;
 }
 
-static bool pl_tex_params_superset(struct pl_tex_params a, struct pl_tex_params b)
+bool pl_tex_params_superset(struct pl_tex_params a, struct pl_tex_params b)
 {
     return a.w == b.w && a.h == b.h && a.d == b.d &&
            a.format          == b.format &&
@@ -392,37 +392,38 @@ void pl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
     strip_coords(src, &fixed.src_rc);
     strip_coords(dst, &fixed.dst_rc);
 
-    require(fixed.src_rc.x0 >= 0 && fixed.src_rc.x0 < src->params.w);
-    require(fixed.src_rc.x1 > 0 && fixed.src_rc.x1 <= src->params.w);
-    require(fixed.dst_rc.x0 >= 0 && fixed.dst_rc.x0 < dst->params.w);
-    require(fixed.dst_rc.x1 > 0 && fixed.dst_rc.x1 <= dst->params.w);
+    pl_rect3d src_rc = fixed.src_rc, dst_rc = fixed.dst_rc;
+    pl_rect3d_normalize(&src_rc);
+    pl_rect3d_normalize(&dst_rc);
+
+    require(src_rc.x0 >= 0 && src_rc.x0 < src->params.w);
+    require(src_rc.x1 > 0 && src_rc.x1 <= src->params.w);
+    require(dst_rc.x0 >= 0 && dst_rc.x0 < dst->params.w);
+    require(dst_rc.x1 > 0 && dst_rc.x1 <= dst->params.w);
 
     if (src->params.h) {
-        require(fixed.src_rc.y0 >= 0 && fixed.src_rc.y0 < src->params.h);
-        require(fixed.src_rc.y1 > 0 && fixed.src_rc.y1 <= src->params.h);
+        require(src_rc.y0 >= 0 && src_rc.y0 < src->params.h);
+        require(src_rc.y1 > 0 && src_rc.y1 <= src->params.h);
     }
 
     if (dst->params.h) {
-        require(fixed.dst_rc.y0 >= 0 && fixed.dst_rc.y0 < dst->params.h);
-        require(fixed.dst_rc.y1 > 0 && fixed.dst_rc.y1 <= dst->params.h);
+        require(dst_rc.y0 >= 0 && dst_rc.y0 < dst->params.h);
+        require(dst_rc.y1 > 0 && dst_rc.y1 <= dst->params.h);
     }
 
     if (src->params.d) {
-        require(fixed.src_rc.z0 >= 0 && fixed.src_rc.z0 < src->params.d);
-        require(fixed.src_rc.z1 > 0 && fixed.src_rc.z1 <= src->params.d);
+        require(src_rc.z0 >= 0 && src_rc.z0 < src->params.d);
+        require(src_rc.z1 > 0 && src_rc.z1 <= src->params.d);
     }
 
     if (dst->params.d) {
-        require(fixed.dst_rc.z0 >= 0 && fixed.dst_rc.z0 < dst->params.d);
-        require(fixed.dst_rc.z1 > 0 && fixed.dst_rc.z1 <= dst->params.d);
+        require(dst_rc.z0 >= 0 && dst_rc.z0 < dst->params.d);
+        require(dst_rc.z1 > 0 && dst_rc.z1 <= dst->params.d);
     }
 
     pl_rect3d full = {0, 0, 0, dst->params.w, dst->params.h, dst->params.d};
     strip_coords(dst, &full);
-
-    pl_rect3d rcnorm = fixed.dst_rc;
-    pl_rect3d_normalize(&rcnorm);
-    if (pl_rect3d_eq(rcnorm, full))
+    if (pl_rect3d_eq(dst_rc, full))
         pl_tex_invalidate(gpu, dst);
 
     const struct pl_gpu_fns *impl = PL_PRIV(gpu);
@@ -430,10 +431,10 @@ void pl_tex_blit(pl_gpu gpu, const struct pl_tex_blit_params *params)
     return;
 
 error:
-    if (src->params.debug_tag || dst->params.debug_tag) {
+    if ((src && src->params.debug_tag) || (dst && dst->params.debug_tag)) {
         PL_ERR(gpu, "  for textures: src %s, dst %s",
-               PL_DEF(src->params.debug_tag, "(unknown)"),
-               PL_DEF(dst->params.debug_tag, "(unknown)"));
+               PL_DEF(src ? src->params.debug_tag : NULL, "(unknown)"),
+               PL_DEF(dst ? dst->params.debug_tag : NULL, "(unknown)"));
     }
 }
 
@@ -995,6 +996,7 @@ static inline void log_shader_sources(pl_log log, enum pl_log_level level,
     pl_unreachable();
 }
 
+#ifndef CI_NO_SHADER_DUMP
 static void log_spec_constants(pl_log log, enum pl_log_level lev,
                                const struct pl_pass_params *params,
                                const void *constant_data)
@@ -1021,6 +1023,7 @@ static void log_spec_constants(pl_log log, enum pl_log_level lev,
         }
     }
 }
+#endif
 
 pl_pass pl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
 {
@@ -1079,8 +1082,10 @@ pl_pass pl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
     require(params->push_constants_size <= gpu->limits.max_pushc_size);
     require(params->push_constants_size == PL_ALIGN2(params->push_constants_size, 4));
 
+#ifndef CI_NO_SHADER_DUMP
     log_shader_sources(gpu->log, PL_LOG_DEBUG, params);
     log_spec_constants(gpu->log, PL_LOG_DEBUG, params, params->constant_data);
+#endif
 
     const struct pl_gpu_fns *impl = PL_PRIV(gpu);
     pl_pass pass = impl->pass_create(gpu, params);
@@ -1106,7 +1111,8 @@ void pl_pass_destroy(pl_gpu gpu, pl_pass *pass)
     *pass = NULL;
 }
 
-void pl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+void pl_pass_run_ex(pl_gpu gpu, const struct pl_pass_run_params *params,
+                    bool defer_submit)
 {
     pl_pass pass = params->pass;
     struct pl_pass_run_params new = *params;
@@ -1254,10 +1260,19 @@ void pl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
     }
 
     const struct pl_gpu_fns *impl = PL_PRIV(gpu);
-    impl->pass_run(gpu, &new);
+    if (defer_submit && impl->pass_run_deferred) {
+        impl->pass_run_deferred(gpu, &new);
+    } else {
+        impl->pass_run(gpu, &new);
+    }
 
 error:
     return;
+}
+
+void pl_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+{
+    pl_pass_run_ex(gpu, params, false);
 }
 
 void pl_gpu_flush(pl_gpu gpu)

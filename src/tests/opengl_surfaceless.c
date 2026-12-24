@@ -66,6 +66,7 @@ static void opengl_swapchain_tests(pl_opengl gl,
     pl_swapchain sw;
     sw = pl_opengl_create_swapchain(gl, pl_opengl_swapchain_params(
         .swap_buffers = swap_buffers,
+        .max_swapchain_depth = 2,
         .priv = &(struct swapchain_priv) { display, surface },
     ));
     REQUIRE(sw);
@@ -88,6 +89,7 @@ static void opengl_swapchain_tests(pl_opengl gl,
     }
 
     pl_swapchain_destroy(&sw);
+    REQUIRE(!pl_gpu_is_failed(gpu));
 }
 
 int main()
@@ -123,6 +125,7 @@ int main()
         EGLenum profile;
     } egl_vers[] = {
         { EGL_OPENGL_API,       EGL_OPENGL_BIT,     4, 6, 460, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT },
+        { EGL_OPENGL_API,       EGL_OPENGL_BIT,     4, 5, 450, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT },
         { EGL_OPENGL_API,       EGL_OPENGL_BIT,     3, 3, 330, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT },
         { EGL_OPENGL_API,       EGL_OPENGL_BIT,     3, 0, 130, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT, },
         { EGL_OPENGL_ES_API,    EGL_OPENGL_ES3_BIT, 3, 0, 300, },

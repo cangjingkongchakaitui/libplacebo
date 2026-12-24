@@ -3,6 +3,39 @@
 The following provides an overview of all options available via the built-in
 `pl_options` system.
 
+## Syntax
+
+Options are given as `key=value` pairs. `pl_options_load` accepts any number of
+them in a single string, separated by spaces, newlines, commas (`,`),
+semicolons (`;`) or colons (`:`):
+
+```
+upscaler=ewa_lanczossharp,downscaler=hermite,deband=yes
+```
+
+Values are parsed and printed locale-invariantly, so a string produced by
+`pl_options_save` always loads back identically, on any machine.
+
+Options belonging to a nested struct (`PL_OPT_STRUCT`) are addressed by their
+full path, with each component separated by a `.`. For example, an option list
+exposing a `pl_color_space` under the key `color` would accept:
+
+```
+color.transfer=pq,color.hdr.max_luma=1000
+```
+
+Such a path works anywhere a plain key does: `pl_options_set_str`,
+`pl_options_get` and `pl_find_option` all take one, and `pl_options_iterate`
+reports one back through `pl_opt_data.path`. Note that `pl_opt_t.key` only ever
+holds the final component.
+
+!!! note "`pl_options` itself is flat"
+    The option list documented below is deliberately *not* nested. Although
+    `pl_options` stores its settings in sub-structs such as
+    `pl_deband_params`, every option is reachable by a single top-level key
+    (e.g. `deband_iterations`, not `deband_params.iterations`). This is to
+    preserve backwards compatibility with older configuration files.
+
 ## Global preset
 
 ### `preset=<default|fast|high_quality>`
@@ -46,7 +79,6 @@ Sets the filter used for downscaling. Defaults to `hermite`. Pass
 roughly ordered from fastest to slowest:
 
 - `none`: Use the same filter as specified for `upscaler`
-- `box`: Box averaging (very fast)
 - `hermite`: Hermite-weighted averaging (fast)
 - `bilinear`: Bilinear (triangle) averaging (fast)
 - `bicubic`: Bicubic interpolation (fast)
@@ -495,7 +527,7 @@ average brightness to the (scaled) target average, while a value of `0.0` never
 modifies scene brightness.
 
 Affects all methods that use the ST2094 knee point determination (currently
-`spline`, `st2094-40` and `st2094-10`). Defaults to `0.4`.
+`spline`, `st2094-40` and `st2094-10`). Defaults to `0.3`.
 
 #### `knee_minimum=<0.0..0.5>`, `knee_maximum=<0.5..1.0>`
 
@@ -531,6 +563,13 @@ shadow/highlight details, while lower values make the curve shallowed (closer
 to `linear`), preserving highlights at the cost of losing midtone contrast.
 Values above `1.0` are possible, resulting in an output with more contrast than
 the input. Defaults to `0.5`.
+
+#### `spline_shoulder=<0.0..1.0>`
+
+Shoulder hardness for the `spline` function. At `0.0` the curve starts to roll
+off right at the knee. Higher values keep it linear for longer above the knee,
+which preserves the brightness of midtones and highlights at the cost of
+gradation near the peak. Defaults to `0.15`.
 
 #### `reinhard_contrast=<0.0..1.0>`
 
@@ -883,6 +922,18 @@ If set to a value above `0.0`, the output will be rendered with rounded
 corners, as if an alpha transparency mask had been applied. The value indicates
 the relative fraction of the side length to round - a value of `1.0` rounds the
 corners as much as possible. Defaults to `0.0`.
+
+### `edge_feather=<float>`
+
+If set to a value above `0.0`, the image's edges fade out smoothly instead of
+ending sharply, as if a feathered alpha transparency mask had been applied. The
+value is the width (in pixels) of the fade inside the edge, up to half the
+shorter side. Defaults to `0.0`.
+
+### `transparency=<0.0..1.0>`
+
+The (inverted) alpha value of the image itself, multiplied on top of any alpha
+channel it already has. Defaults to `0.0`.
 
 ### `blend_against_tiles=<yes|no>`
 

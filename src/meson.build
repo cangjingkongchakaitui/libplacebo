@@ -56,6 +56,7 @@ headers = [
   'cache.h',
   'colorspace.h',
   'common.h',
+  'compositor.h',
   'd3d11.h',
   'dispatch.h',
   'dither.h',
@@ -74,6 +75,7 @@ headers = [
   'shaders/film_grain.h',
   'shaders/icc.h',
   'shaders/lut.h',
+  'shaders/motion.h',
   'shaders/sampling.h',
   'shaders.h',
   'swapchain.h',
@@ -92,6 +94,7 @@ sources = [
   'cache.c',
   'colorspace.c',
   'common.c',
+  'compositor.c',
   'convert.cc',
   'dither.c',
   'dispatch.c',
@@ -106,6 +109,7 @@ sources = [
   'options.c',
   'pl_alloc.c',
   'pl_string.c',
+  'scene.c',
   'swapchain.c',
   'tone_mapping.c',
   'utils/dolbyvision.c',
@@ -133,10 +137,12 @@ tests = [
   'cache.c',
   'colorspace.c',
   'common.c',
+  'compositor.c',
   'dither.c',
   'dummy.c',
   'lut.c',
   'filters.c',
+  'scene.c',
   'options.c',
   'string.c',
   'tone_mapping.c',
@@ -156,6 +162,7 @@ components = configuration_data()
 ### Optional dependencies / components
 subdir('glsl')
 subdir('d3d11')
+subdir('dxgi')
 subdir('opengl')
 subdir('vulkan')
 
@@ -302,9 +309,8 @@ pkg.generate(
 tdep_static = declare_dependency(
     dependencies: build_deps,
     include_directories: [ inc, include_directories('.') ],
-    compile_args: '-DPL_STATIC'
-    # TODO: Define objects here once Meson 1.1.0 is ok to use
-    # objects: lib.extract_all_objects(recursive: false)
+    compile_args: '-DPL_STATIC',
+    objects: lib.extract_all_objects(recursive: false)
   )
 
 tdep_shared = declare_dependency(

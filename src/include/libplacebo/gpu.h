@@ -274,7 +274,7 @@ enum pl_fmt_type {
 enum pl_fmt_caps {
     PL_FMT_CAP_SAMPLEABLE    = 1 << 0,  // may be sampled from (PL_DESC_SAMPLED_TEX)
     PL_FMT_CAP_STORABLE      = 1 << 1,  // may be used as storage image (PL_DESC_STORAGE_IMG)
-    PL_FMT_CAP_LINEAR        = 1 << 2,  // may be linearly samplied from (PL_TEX_SAMPLE_LINEAR)
+    PL_FMT_CAP_LINEAR        = 1 << 2,  // may be linearly sampled from (PL_TEX_SAMPLE_LINEAR)
     PL_FMT_CAP_RENDERABLE    = 1 << 3,  // may be rendered to (pl_pass_params.target_fmt)
     PL_FMT_CAP_BLENDABLE     = 1 << 4,  // may be blended to (pl_pass_params.enable_blend)
     PL_FMT_CAP_BLITTABLE     = 1 << 5,  // may be blitted from/to (pl_tex_blit)
@@ -735,6 +735,7 @@ enum pl_sampler_type {
     PL_SAMPLER_NORMAL,      // gsampler2D, gsampler3D etc.
     PL_SAMPLER_RECT,        // gsampler2DRect
     PL_SAMPLER_EXTERNAL,    // gsamplerExternalOES
+    PL_SAMPLER_EXTERNAL_YUV, // __samplerExternal2DY2YEXT (raw YUV)
     PL_SAMPLER_TYPE_COUNT,
 };
 
@@ -778,6 +779,10 @@ struct pl_tex_t {
     // If `params.sampleable` is true, this indicates the correct sampler type
     // to use when sampling from this texture.
     enum pl_sampler_type sampler_type;
+
+    // Backend-specific sampler identity. A non-zero value means render passes
+    // must be specialized for the immutable sampler attached to this texture.
+    uint64_t sampler_signature;
 };
 
 // Create a texture (with undefined contents). Returns NULL on failure. This is
@@ -876,16 +881,21 @@ struct pl_tex_transfer_params {
     // not guaranteed that all GPUs support this.
     pl_timer timer;
 
-    // An optional callback to fire after the operation completes. If this is
-    // specified, then the operation is performed asynchronously. Note that
-    // transfers to/from buffers are always asynchronous, even without, this
-    // field, so it's more useful for `ptr` transfers. (Though it can still be
-    // helpful to avoid having to manually poll buffers all the time)
+    // An optional callback to fire after the host-side data source/target
+    // (i.e. `buf` or `ptr`) is no longer in use. If this is specified, then
+    // the operation is also performed asynchronously.
     //
-    // When this is *not* specified, uploads from `ptr` are either synchronous,
-    // or internally asynchronous but with an extra host memcpy, while
-    // downloads from `ptr` are blocking. As such, it's recommended to always
-    // try using asynchronous texture transfers wherever possible.
+    // --- Transfers to/from buffers:
+    //   These are always asynchronous, even without a callback. If set, it
+    //   fires once the buf<->tex transfer has completed.
+    //
+    // --- Transfers to/from pointers with a callback:
+    //   These are asynchronous. The callback fires once the host pointer is
+    //   no longer active. On upload, the `tex` itself may still be in use.
+    //
+    // --- Transfers to/from pointers, without a callback:
+    //   These are synchronous (blocking). On upload, it will return as soon
+    //   as `ptr` is done being read from, but the `tex` may still be in use.
     //
     // Note: Requires `pl_gpu_limits.callbacks`
     //
@@ -1139,6 +1149,12 @@ struct pl_desc {
     // the other descriptor types (uniform buffers and sampled textures are
     // always read-only).
     enum pl_desc_access access;
+
+    // Static sampler state used while creating sampled-texture descriptors.
+    // `sampler_signature` is zero for ordinary dynamically bound samplers.
+    uint64_t sampler_signature;
+    enum pl_tex_address_mode address_mode;
+    enum pl_tex_sample_mode sample_mode;
 };
 
 // Framebuffer blending mode (for raster passes)

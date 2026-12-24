@@ -1,8 +1,8 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 
+#include <libplacebo/compositor.h>
 #include <libplacebo/options.h>
-#include <libplacebo/utils/frame_queue.h>
 
 #include "common.h"
 #include "pl_thread.h"
@@ -10,20 +10,7 @@
 #define MAX_FRAME_PASSES 256
 #define MAX_BLEND_PASSES 8
 #define MAX_BLEND_FRAMES 8
-
-enum {
-    ZOOM_PAD = 0,
-    ZOOM_CROP,
-    ZOOM_STRETCH,
-    ZOOM_FIT,
-    ZOOM_RAW,
-    ZOOM_400,
-    ZOOM_200,
-    ZOOM_100,
-    ZOOM_50,
-    ZOOM_25,
-    ZOOM_COUNT,
-};
+#define MAX_MOTION_PASSES 128
 
 struct plplay_args {
     const struct pl_render_params *preset;
@@ -43,10 +30,10 @@ struct plplay {
 
     // libplacebo
     pl_log log;
-    pl_renderer renderer;
-    pl_queue queue;
     pl_cache cache;
     uint64_t cache_sig;
+    pl_compositor comp;
+    pl_input input;
 
     // libav*
     AVFormatContext *format;
@@ -58,8 +45,6 @@ struct plplay {
 
     // settings / ui state
     pl_options opts;
-    pl_rotation target_rot;
-    int target_zoom;
     bool colorspace_hint;
     bool colorspace_hint_dynamic;
     bool ignore_dovi;
@@ -74,6 +59,11 @@ struct plplay {
     bool force_hdr_enable;
     bool fps_override;
     float fps;
+
+    // playback controls
+    bool paused;
+    double step;          // requested PTS step in seconds, or 0 if none
+    float step_fps;       // custom step, 0 until initialized from the content FPS
 
     // ICC profile
     pl_icc_object icc;
@@ -90,8 +80,10 @@ struct plplay {
     // pass metadata
     struct pl_dispatch_info blend_info[MAX_BLEND_FRAMES][MAX_BLEND_PASSES];
     struct pl_dispatch_info frame_info[MAX_FRAME_PASSES];
+    struct pl_dispatch_info motion_info[MAX_MOTION_PASSES];
     int num_frame_passes;
     int num_blend_passes[MAX_BLEND_FRAMES];
+    int num_motion_passes;
 
     // playback statistics
     struct {
@@ -114,6 +106,55 @@ struct plplay {
 };
 
 void update_settings(struct plplay *p, const struct pl_frame *target);
+
+// Returns the PTS of the first queued frame after `pts`, or 0 if none
+static inline double next_frame_pts(pl_queue queue, double pts)
+{
+    struct pl_source_frame next;
+    for (int i = 0;; i++) {
+        if (!pl_queue_peek(queue, i, &next))
+            break;
+        if (next.pts > pts)
+            return next.pts;
+    }
+
+    return 0.0;
+}
+
+static inline double content_fps(const struct plplay *p)
+{
+    double fps = av_q2d(p->stream->avg_frame_rate);
+    return fps > 0 ? fps : pl_queue_estimate_fps(p->input->queue);
+}
+
+static inline double vsync_fps(const struct plplay *p)
+{
+    if (p->fps_override)
+        return p->fps;
+
+    // Not pl_queue_estimate_vps(), since stepping feeds into that estimate
+    const struct timing *t = &p->stats.vsync_interval;
+    return t->sum > 0 ? t->count / t->sum : 0.0;
+}
+
+// Steps by 1/fps, which also becomes the custom step
+static inline void step_by_fps(struct plplay *p, double fps)
+{
+    if (fps <= 0)
+        return;
+    p->step_fps = fps;
+    p->step = 1.0 / fps;
+}
+
+// Steps to the next frame, but sets the custom step to a full frame
+static inline void step_to_next_frame(struct plplay *p)
+{
+    double pts = p->stats.current_pts;
+    double next = next_frame_pts(p->input->queue, pts);
+    if (next)
+        p->step = next - pts;
+    p->step_fps = content_fps(p);
+}
 
 static inline void apply_csp_overrides(struct plplay *p, struct pl_color_space *csp)
 {

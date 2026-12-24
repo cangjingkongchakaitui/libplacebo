@@ -1153,7 +1153,7 @@ static bool bind_pass_tex(pl_shader sh, pl_str name,
     GLSLH("#define %.*s_raw "$" \n", PL_STR_FMT(name), id);
     GLSLH("#define %.*s_pos "$" \n", PL_STR_FMT(name), pos);
     GLSLH("#define %.*s_map "$"_map \n", PL_STR_FMT(name), pos);
-    GLSLH("#define %.*s_size vec2(textureSize("$", 0)) \n", PL_STR_FMT(name), id);
+    GLSLH("#define %.*s_size vec2("$") \n", PL_STR_FMT(name), sh_tex_size(sh, id));
     GLSLH("#define %.*s_pt "$" \n", PL_STR_FMT(name), pt);
 
     float off[2] = { ptex->rect.x0, ptex->rect.y0 };
@@ -1278,6 +1278,7 @@ static struct pl_hook_res hook_hook(void *priv, const struct pl_hook_params *par
 
         // Generate a new shader object
         sh = pl_dispatch_begin(params->dispatch);
+        sh->opaque = true;
 
         // Bind all necessary input textures
         for (int i = 0; i < PL_ARRAY_SIZE(hook->bind_tex); i++) {
@@ -1488,7 +1489,7 @@ static struct pl_hook_res hook_hook(void *priv, const struct pl_hook_params *par
                 goto error;
             }
 
-            GLSLP("#define out_image "$" \n", sh_desc(sh, (struct pl_shader_desc) {
+            GLSLG("#define out_image "$" \n", sh_desc(sh, (struct pl_shader_desc) {
                 .binding.object = fbo,
                 .desc = {
                     .name = "out_image",

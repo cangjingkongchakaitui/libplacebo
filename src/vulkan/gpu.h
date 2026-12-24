@@ -29,11 +29,6 @@
 
 pl_gpu pl_gpu_create_vk(struct vk_ctx *vk);
 
-// This function takes the current graphics command and steals it from the
-// GPU, so the caller can do custom vk_cmd_ calls on it. The caller should
-// submit it as well.
-struct vk_cmd *pl_vk_steal_cmd(pl_gpu gpu);
-
 // Print memory usage statistics
 void pl_vk_print_heap(pl_gpu, enum pl_log_level);
 
@@ -70,6 +65,10 @@ struct pl_vk {
 
     // Array of VkSamplers for every combination of sample/address modes
     VkSampler samplers[PL_TEX_SAMPLE_MODE_COUNT][PL_TEX_ADDRESS_MODE_COUNT];
+
+    pl_mutex ycbcr_lock;
+    struct vk_ycbcr_sampler *ycbcr_samplers;
+    uint64_t next_sampler_signature;
 
     // To avoid spamming warnings
     bool warned_modless;
@@ -128,6 +127,20 @@ struct pl_tex_vk {
     bool held;
 };
 
+struct vk_ycbcr_sampler {
+    struct vk_ycbcr_sampler *next;
+    uint64_t signature;
+    VkFormat format;
+    VkImageUsageFlags usage;
+    struct pl_vulkan_ycbcr_params params;
+    uint32_t descriptor_count;
+    VkSamplerYcbcrConversion conversion;
+    VkSampler samplers[PL_TEX_SAMPLE_MODE_COUNT];
+};
+
+// Entries are immutable after publication and live until GPU destruction.
+const struct vk_ycbcr_sampler *vk_ycbcr_sampler_find(pl_gpu, uint64_t signature);
+
 pl_tex vk_tex_create(pl_gpu, const struct pl_tex_params *);
 void vk_tex_deref(pl_gpu, pl_tex);
 void vk_tex_invalidate(pl_gpu, pl_tex);
@@ -136,6 +149,9 @@ void vk_tex_blit(pl_gpu, const struct pl_tex_blit_params *);
 bool vk_tex_upload(pl_gpu, const struct pl_tex_transfer_params *);
 bool vk_tex_download(pl_gpu, const struct pl_tex_transfer_params *);
 bool vk_tex_poll(pl_gpu, pl_tex, uint64_t timeout);
+// If supplied, track this submission in pending until its command retires.
+bool vk_tex_hold(pl_gpu, const struct pl_vulkan_hold_params *,
+                 pl_rc_t *pending, int *queue_index);
 void vk_tex_barrier(pl_gpu, struct vk_cmd *, pl_tex, VkPipelineStageFlags2,
                     VkAccessFlags2, VkImageLayout, uint32_t qf);
 
@@ -173,3 +189,4 @@ int vk_desc_namespace(pl_gpu, enum pl_desc_type);
 pl_pass vk_pass_create(pl_gpu, const struct pl_pass_params *);
 void vk_pass_destroy(pl_gpu, pl_pass);
 void vk_pass_run(pl_gpu, const struct pl_pass_run_params *);
+void vk_pass_run_deferred(pl_gpu, const struct pl_pass_run_params *);

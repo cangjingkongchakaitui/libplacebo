@@ -30,12 +30,12 @@ struct pl_timer_t {
     VkQueryPool qpool; // even=start, odd=stop
     int index_write; // next index to write to
     int index_read; // next index to read from
-    uint64_t pending; // bitmask of queries that are still running
+    atomic_uint_fast8_t pending; // bitmask of queries that are still running
 };
 
-static inline uint64_t timer_bit(int index)
+static inline uint_fast8_t timer_bit(int index)
 {
-    return 1llu << (index / 2);
+    return 1u << (index / 2);
 }
 
 static void timer_destroy_cb(pl_gpu gpu, pl_timer timer)
@@ -43,7 +43,7 @@ static void timer_destroy_cb(pl_gpu gpu, pl_timer timer)
     struct pl_vk *p = PL_PRIV(gpu);
     struct vk_ctx *vk = p->vk;
 
-    pl_assert(!timer->pending);
+    pl_assert(!atomic_load(&timer->pending));
     vk->DestroyQueryPool(vk->dev, timer->qpool, PL_VK_ALLOC);
     pl_free(timer);
 }
@@ -86,7 +86,7 @@ static uint64_t vk_timer_query(pl_gpu gpu, pl_timer timer)
         return 0; // no more unprocessed results
 
     vk_poll_commands(vk, 0);
-    if (timer->pending & timer_bit(timer->index_read))
+    if (atomic_load(&timer->pending) & timer_bit(timer->index_read))
         return 0; // still waiting for results
 
     VkResult res;
@@ -123,7 +123,7 @@ static void timer_begin(pl_gpu gpu, struct vk_cmd *cmd, pl_timer timer)
     }
 
     vk_poll_commands(vk, 0);
-    if (timer->pending & timer_bit(timer->index_write))
+    if (atomic_load(&timer->pending) & timer_bit(timer->index_write))
         return; // next query is still running, skip this timer
 
     VkQueueFlags reset_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
@@ -187,7 +187,7 @@ static void timer_end_cb(void *ptimer, void *pindex)
 {
     pl_timer timer = ptimer;
     int index = (uintptr_t) pindex;
-    timer->pending &= ~timer_bit(index);
+    atomic_fetch_and(&timer->pending, ~timer_bit(index));
 }
 
 bool _end_cmd(pl_gpu gpu, struct vk_cmd **pcmd, bool submit)
@@ -212,7 +212,7 @@ bool _end_cmd(pl_gpu gpu, struct vk_cmd **pcmd, bool submit)
         vk->CmdWriteTimestamp(cmd->buf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                               timer->qpool, timer->index_write + 1);
 
-        timer->pending |= timer_bit(timer->index_write);
+        atomic_fetch_or(&timer->pending, timer_bit(timer->index_write));
         vk_cmd_callback(cmd, timer_end_cb, timer,
                         (void *) (uintptr_t) timer->index_write);
 
@@ -261,8 +261,19 @@ static void vk_gpu_destroy(pl_gpu gpu)
         for (enum pl_tex_address_mode a = 0; a < PL_TEX_ADDRESS_MODE_COUNT; a++)
             vk->DestroySampler(vk->dev, p->samplers[s][a], PL_VK_ALLOC);
     }
+    while (p->ycbcr_samplers) {
+        struct vk_ycbcr_sampler *sampler = p->ycbcr_samplers;
+        p->ycbcr_samplers = sampler->next;
+        for (enum pl_tex_sample_mode s = 0;
+             s < PL_TEX_SAMPLE_MODE_COUNT; s++)
+            vk->DestroySampler(vk->dev, sampler->samplers[s], PL_VK_ALLOC);
+        vk->DestroySamplerYcbcrConversion(vk->dev, sampler->conversion,
+                                          PL_VK_ALLOC);
+        pl_free(sampler);
+    }
 
     pl_spirv_destroy(&p->spirv);
+    pl_mutex_destroy(&p->ycbcr_lock);
     pl_mutex_destroy(&p->recording);
     pl_free((void *) gpu);
 }
@@ -424,6 +435,7 @@ pl_gpu pl_gpu_create_vk(struct vk_ctx *vk)
 
     struct pl_vk *p = PL_PRIV(gpu);
     pl_mutex_init(&p->recording);
+    pl_mutex_init(&p->ycbcr_lock);
     p->vk = vk;
     p->impl = pl_fns_vk;
     p->spirv = pl_spirv_create(vk->log, get_spirv_version(vk));
@@ -431,8 +443,13 @@ pl_gpu pl_gpu_create_vk(struct vk_ctx *vk)
         goto error;
 
     // Query all device properties
+    VkPhysicalDeviceDriverProperties driver_props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    };
+
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci_props = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT,
+        .pNext = &driver_props,
     };
 
     VkPhysicalDeviceIDPropertiesKHR id_props = {
@@ -537,7 +554,8 @@ pl_gpu pl_gpu_create_vk(struct vk_ctx *vk)
         .max_buffer_texels  = PL_MIN(limits.maxTexelBufferElements, max_size),
         .align_host_ptr     = host_props.minImportedHostPointerAlignment,
         .host_cached        = vk_malloc_avail(vk->ma, VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
-        .host_ptr_slow      = props.properties.vendorID == VK_VENDOR_ID_NVIDIA,
+        .host_ptr_slow      = driver_props.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+                              driver_props.driverID == VK_DRIVER_ID_AMD_PROPRIETARY,
         // pl_tex
         .max_tex_1d_dim     = limits.maxImageDimension1D,
         .max_tex_2d_dim     = limits.maxImageDimension2D,
@@ -585,7 +603,12 @@ pl_gpu pl_gpu_create_vk(struct vk_ctx *vk)
         gpu->pci.function = pci_props.pciFunction;
     }
 
-    if (vk->CmdPushDescriptorSetKHR)
+    const VkPhysicalDeviceVulkan14Features *vk14 = vk_find_struct(&vk->features,
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES);
+    bool has_pushd = vk14 && vk14->pushDescriptor;
+    for (int i = 0; i < vk->exts.num; i++)
+        has_pushd |= !strcmp(vk->exts.elem[i], VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    if (vk->CmdPushDescriptorSetKHR && has_pushd)
         p->max_push_descriptors = pushd_props.maxPushDescriptors;
 
     if (copy_props.copyDstLayoutCount || copy_props.copySrcLayoutCount) {
@@ -772,25 +795,6 @@ static bool vk_gpu_is_failed(pl_gpu gpu)
     return vk->failed;
 }
 
-struct vk_cmd *pl_vk_steal_cmd(pl_gpu gpu)
-{
-    struct pl_vk *p = PL_PRIV(gpu);
-    struct vk_ctx *vk = p->vk;
-
-    pl_mutex_lock(&p->recording);
-    struct vk_cmd *cmd = p->cmd;
-    p->cmd = NULL;
-    pl_mutex_unlock(&p->recording);
-
-    struct vk_cmdpool *pool = vk->pool_graphics;
-    if (!cmd || cmd->pool != pool) {
-        vk_cmd_submit(&cmd);
-        cmd = vk_cmd_begin(pool, NULL);
-    }
-
-    return cmd;
-}
-
 void pl_vk_print_heap(pl_gpu gpu, enum pl_log_level lev)
 {
     struct pl_vk *p = PL_PRIV(gpu);
@@ -819,6 +823,7 @@ static const struct pl_gpu_fns pl_fns_vk = {
     .pass_create            = vk_pass_create,
     .pass_destroy           = vk_pass_destroy,
     .pass_run               = vk_pass_run,
+    .pass_run_deferred      = vk_pass_run_deferred,
     .timer_create           = vk_timer_create,
     .timer_destroy          = vk_timer_destroy,
     .timer_query            = vk_timer_query,

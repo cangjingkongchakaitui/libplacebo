@@ -228,7 +228,9 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
 
             bool fullscreen = window_is_fullscreen(p->win);
             p->toggle_fullscreen = nk_checkbox_label(nk, "Fullscreen", &fullscreen);
+            nk_spacing(nk, 1);
             nk_property_float(nk, "Corner rounding", 0.0, &par->corner_rounding, 1.0, 0.1, 0.01);
+            nk_property_float(nk, "Edge feather", 0, &par->edge_feather, 100.0, 1, 0.1);
 
             struct nk_colorf bg = {
                 par->background_color[0],
@@ -295,9 +297,58 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
             };
 
             nk_layout_row_dynamic(nk, 24, 2);
-            nk_label(nk, "Display orientation:", NK_TEXT_LEFT);
-            p->target_rot = nk_combo(nk, rotations, 4, p->target_rot,
-                                     16, nk_vec2(nk_widget_width(nk), 100));
+            nk_label(nk, "Image rotation:", NK_TEXT_LEFT);
+            p->input->rotation = nk_combo(nk, rotations, 4, p->input->rotation,
+                                          16, nk_vec2(nk_widget_width(nk), 100));
+
+            static const char *fit_modes[PL_FIT_MODE_COUNT] = {
+                [PL_FIT_CONTAIN]    = "Contain",
+                [PL_FIT_COVER]      = "Cover",
+                [PL_FIT_FILL]       = "Fill",
+                [PL_FIT_SCALE_DOWN] = "Scale down",
+                [PL_FIT_PLACE]      = "Place",
+                [PL_FIT_RAW]        = "Raw (unscaled)",
+            };
+
+            nk_label(nk, "Image placement:", NK_TEXT_LEFT);
+            p->input->fit = nk_combo(nk, fit_modes, PL_FIT_MODE_COUNT, p->input->fit,
+                                     16, nk_vec2(nk_widget_width(nk), 500));
+
+            nk_label(nk, "Focus point:", NK_TEXT_LEFT);
+            if (nk_button_label(nk, "Center"))
+                p->input->focus = (pl_vec2df) { 0.5f, 0.5f };
+            nk_property_float(nk, "Focus X", 0, &p->input->focus.x, 1, 0.05f, 0.005f);
+            nk_property_float(nk, "Focus Y", 0, &p->input->focus.y, 1, 0.05f, 0.005f);
+            nk_tree_pop(nk);
+        }
+
+        if (nk_tree_push(nk, NK_TREE_NODE, "Playback controls", NK_MAXIMIZED)) {
+            char label[32];
+            nk_layout_row_dynamic(nk, 24, 2);
+            if (nk_button_label(nk, p->paused ? "Play" : "Pause"))
+                p->paused = !p->paused;
+            nk_labelf(nk, NK_TEXT_LEFT, "PTS: %.3f", p->stats.current_pts);
+
+            static const int rates[] = { 24, 30, 50, 60, 120, 144, 240 };
+            const int num_rates = sizeof(rates) / sizeof(rates[0]);
+            nk_layout_row_dynamic(nk, 24, num_rates);
+            for (int i = 0; i < num_rates; i++) {
+                snprintf(label, sizeof(label), "1/%d", rates[i]);
+                if (nk_button_label(nk, label))
+                    step_by_fps(p, rates[i]);
+            }
+
+            nk_layout_row_dynamic(nk, 24, 2);
+            nk_property_float(nk, "Custom (1/s)", 0.0f, &p->step_fps, 1000.0f, 1.0f, 0.01f);
+            if (nk_button_label(nk, "Advance"))
+                step_by_fps(p, p->step_fps);
+
+            double vsync = vsync_fps(p);
+            if (nk_button_label(nk, "Next frame"))
+                step_to_next_frame(p);
+            snprintf(label, sizeof(label), "One vsync (1/%.2f)", vsync);
+            if (nk_button_label(nk, label))
+                step_by_fps(p, vsync);
             nk_tree_pop(nk);
         }
 
@@ -308,28 +359,7 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
             static const char *tscale_none = "None (No frame mixing)";
             #define SCALE_DESC(scaler, fallback) (par->scaler ? par->scaler->description : fallback)
 
-            static const char *zoom_modes[ZOOM_COUNT] = {
-                [ZOOM_PAD]        = "Pad to window",
-                [ZOOM_CROP]       = "Crop to window",
-                [ZOOM_STRETCH]    = "Stretch to window",
-                [ZOOM_FIT]        = "Fit inside window",
-                [ZOOM_RAW]        = "Unscaled (raw)",
-                [ZOOM_400]        = "400% zoom",
-                [ZOOM_200]        = "200% zoom",
-                [ZOOM_100]        = "100% zoom",
-                [ZOOM_50]         = " 50% zoom",
-                [ZOOM_25]         = " 25% zoom",
-            };
-
             nk_layout_row(nk, NK_DYNAMIC, 24, 2, (float[]){ 0.3, 0.7 });
-            nk_label(nk, "Zoom mode:", NK_TEXT_LEFT);
-            int zoom = nk_combo(nk, zoom_modes, ZOOM_COUNT, p->target_zoom, 16, nk_vec2(nk_widget_width(nk), 500));
-            if (zoom != p->target_zoom) {
-                // Image crop may change
-                pl_renderer_flush_cache(p->renderer);
-                p->target_zoom = zoom;
-            }
-
             nk_label(nk, "Upscaler:", NK_TEXT_LEFT);
             if (nk_combo_begin_label(nk, SCALE_DESC(upscaler, scale_none), nk_vec2(nk_widget_width(nk), 500))) {
                 nk_layout_row_dynamic(nk, 16, 1);
@@ -417,6 +447,70 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
                 *spar = pl_sigmoid_default_params;
             nk_property_float(nk, "Sigmoid center", 0, &spar->center, 1, 0.1, 0.01);
             nk_property_float(nk, "Sigmoid slope", 0, &spar->slope, 100, 1, 0.1);
+            nk_tree_pop(nk);
+        }
+
+        if (nk_tree_push(nk, NK_TREE_NODE, "Frame interpolation", NK_MINIMIZED)) {
+            struct pl_frame_interp_params *ipar = &opts->frame_interp_params;
+            struct pl_motion_estimate_params *mpar = &ipar->motion;
+            nk_layout_row_dynamic(nk, 24, 2);
+            par->frame_interp_params = nk_check_label(nk, "Enable", par->frame_interp_params) ? ipar : NULL;
+            if (nk_button_label(nk, "Reset settings"))
+                *ipar = pl_frame_interp_default_params;
+
+            static const char *interp_algos[PL_FRAME_INTERP_ALGO_COUNT] = {
+                [PL_FRAME_INTERP_GATHER]        = "Pixel gather",
+                [PL_FRAME_INTERP_VISUALIZE]     = "Visualize",
+            };
+
+            nk_label(nk, "Algorithm", NK_TEXT_LEFT);
+            ipar->algo = nk_combo(nk, interp_algos, PL_FRAME_INTERP_ALGO_COUNT,
+                                  ipar->algo, 16, nk_vec2(nk_widget_width(nk), 300));
+
+            if (ipar->algo == PL_FRAME_INTERP_VISUALIZE) {
+                static const char *vis_modes[PL_MOTION_VISUALIZE_MODE_COUNT] = {
+                    [PL_MOTION_VISUALIZE_FLOW]      = "Motion vectors",
+                    [PL_MOTION_VISUALIZE_QUALITY]   = "Quality",
+                    [PL_MOTION_VISUALIZE_OCCLUSION] = "Occlusion",
+                };
+
+                nk_label(nk, "Visualize", NK_TEXT_LEFT);
+                ipar->visualize = nk_combo(nk, vis_modes, PL_MOTION_VISUALIZE_MODE_COUNT,
+                                           ipar->visualize, 16, nk_vec2(nk_widget_width(nk), 300));
+            }
+
+            nk_label(nk, "Pyramid levels:", NK_TEXT_LEFT);
+            auto_property_int(nk, 0, 0, &mpar->pyramid_levels, 16, 1, 1);
+            nk_property_int(nk, "Coarse block size", 2,
+                            &mpar->block_size_coarse, 64, 2, 2);
+            if (mpar->block_size_fine > mpar->block_size_coarse)
+                mpar->block_size_fine = mpar->block_size_coarse;
+            nk_property_int(nk, "Fine block size", 1, &mpar->block_size_fine,
+                            mpar->block_size_coarse, 1, 1);
+            nk_property_int(nk, "Coarse search radius", 0,
+                            &mpar->search_radius_coarse, 32, 1, 1);
+            nk_property_int(nk, "Fine search radius", 0,
+                            &mpar->search_radius_fine, 32, 1, 1);
+            nk_property_float(nk, "Resolution scale", 0.5, &mpar->scale,
+                              1.0, 0.10, 0.01);
+            float radius_pct = mpar->quality_radius * 100.0f;
+            nk_property_float(nk, "Quality radius (%)", 0.0, &radius_pct, 100.0,
+                              0.5, 0.1);
+            mpar->quality_radius = radius_pct / 100.0f;
+            nk_property_float(nk, "Inpaint threshold", 0.0,
+                              &mpar->inpaint_threshold, 1.0, 0.05, 0.01);
+            nk_property_float(nk, "Strength", -1.0, &ipar->strength, 1.0,
+                              0.05, 0.01);
+
+            switch (ipar->algo) {
+            case PL_FRAME_INTERP_GATHER:
+                nk_property_int(nk, "Trace steps", 0, &ipar->trace_steps, 16, 1, 1);
+                nk_checkbox_label(nk, "Bicubic sampling", &ipar->bicubic);
+                break;
+            default:
+                break;
+            }
+
             nk_tree_pop(nk);
         }
 
@@ -580,7 +674,7 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
             nk_checkbox_label(nk, "Allow 1-frame delay", &ppar->allow_delayed);
 
             struct pl_hdr_metadata metadata;
-            if (pl_renderer_get_hdr_metadata(p->renderer, &metadata)) {
+            if (pl_renderer_get_hdr_metadata(p->input->renderer, &metadata)) {
                 nk_layout_row_dynamic(nk, 24, 2);
                 nk_label(nk, "Detected max luminance:", NK_TEXT_LEFT);
                 nk_labelf(nk, NK_TEXT_LEFT, "%.2f cd/m² (%.2f%% PQ)",
@@ -684,6 +778,7 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
                 nk_property_float(nk, "Spline slope tuning", 0.0, &tc->slope_tuning, 10.0, 0.05, 0.001);
                 nk_property_float(nk, "Spline slope offset", 0.0, &tc->slope_offset, 1.0, 0.05, 0.001);
                 nk_property_float(nk, "Spline contrast", 0.0, &tc->spline_contrast, 1.5, 0.05, 0.001);
+                nk_property_float(nk, "Spline shoulder", 0.0, &tc->spline_shoulder, 1.0, 0.05, 0.001);
                 nk_property_float(nk, "Reinhard contrast", 0.0, &tc->reinhard_contrast, 1.0, 0.05, 0.001);
                 nk_property_float(nk, "Linear knee point", 0.0, &tc->linear_knee, 1.0, 0.05, 0.001);
                 nk_property_float(nk, "Linear exposure", 0.0, &tc->exposure, 10.0, 0.05, 0.001);
@@ -1084,7 +1179,7 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
             if (nk_check_label(nk, "Ignore Dolby Vision metadata", p->ignore_dovi) != p->ignore_dovi) {
                 // Flush the renderer cache on changes, since this can
                 // drastically alter the subjective appearance of the stream
-                pl_renderer_flush_cache(p->renderer);
+                pl_renderer_flush_cache(p->input->renderer);
                 p->ignore_dovi = !p->ignore_dovi;
             }
 
@@ -1097,10 +1192,12 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
                 p->stats.pts_interval = p->stats.vsync_interval = (struct timing) {0};
 
             if (nk_button_label(nk, "Flush renderer cache"))
-                pl_renderer_flush_cache(p->renderer);
+                pl_renderer_flush_cache(p->input->renderer);
             if (nk_button_label(nk, "Recreate renderer")) {
-                pl_renderer_destroy(&p->renderer);
-                p->renderer = pl_renderer_create(p->log, p->win->gpu);
+                // Note: This is technically naughty, as the compositor manages
+                // the lifetime of the renderer. Just a debug/test option.
+                pl_renderer_destroy(&p->input->renderer);
+                p->input->renderer = pl_renderer_create(p->log, p->win->gpu);
             }
 
             if (nk_tree_push(nk, NK_TREE_NODE, "Shader passes / GPU timing", NK_MINIMIZED)) {
@@ -1116,6 +1213,11 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
                         draw_shader_pass(nk, &p->blend_info[j][i]);
                 }
 
+                nk_layout_row_dynamic(nk, 26, 1);
+                nk_label(nk, "Motion estimation:", NK_TEXT_LEFT);
+                for (int i = 0; i < p->num_motion_passes; i++)
+                    draw_shader_pass(nk, &p->motion_info[i]);
+
                 nk_tree_pop(nk);
             }
 
@@ -1124,11 +1226,11 @@ void update_settings(struct plplay *p, const struct pl_frame *target)
                 nk_label(nk, "Current PTS:", NK_TEXT_LEFT);
                 nk_labelf(nk, NK_TEXT_LEFT, "%.3f", p->stats.current_pts);
                 nk_label(nk, "Estimated FPS:", NK_TEXT_LEFT);
-                nk_labelf(nk, NK_TEXT_LEFT, "%.3f", pl_queue_estimate_fps(p->queue));
+                nk_labelf(nk, NK_TEXT_LEFT, "%.3f", pl_queue_estimate_fps(p->input->queue));
                 nk_label(nk, "Estimated vsync rate:", NK_TEXT_LEFT);
-                nk_labelf(nk, NK_TEXT_LEFT, "%.3f", pl_queue_estimate_vps(p->queue));
+                nk_labelf(nk, NK_TEXT_LEFT, "%.3f", pl_queue_estimate_vps(p->input->queue));
                 nk_label(nk, "PTS drift offset:", NK_TEXT_LEFT);
-                nk_labelf(nk, NK_TEXT_LEFT, "%.3f ms", 1e3 * pl_queue_pts_offset(p->queue));
+                nk_labelf(nk, NK_TEXT_LEFT, "%.3f ms", 1e3 * pl_queue_pts_offset(p->input->queue));
                 nk_label(nk, "Frames rendered:", NK_TEXT_LEFT);
                 nk_labelf(nk, NK_TEXT_LEFT, "%"PRIu32, p->stats.rendered);
                 nk_label(nk, "Decoded frames", NK_TEXT_LEFT);

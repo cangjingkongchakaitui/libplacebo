@@ -130,19 +130,20 @@ static inline void destroy_pipeline(struct vk_ctx *vk, void *pipeline)
 
 VK_CB_FUNC_DEF(destroy_pipeline);
 
-static VkResult vk_recreate_pipelines(struct vk_ctx *vk, pl_pass pass,
+static VkResult vk_recreate_pipelines(pl_gpu gpu, pl_pass pass,
                                       bool derivable, VkPipeline base,
                                       VkPipeline *out_pipe)
 {
+    struct pl_vk *p = PL_PRIV(gpu);
+    struct vk_ctx *vk = p->vk;
     struct pl_pass_vk *pass_vk = PL_PRIV(pass);
     const struct pl_pass_params *params = &pass->params;
 
     // The old pipeline might still be in use, so we have to destroy it
     // asynchronously with a device idle callback
     if (*out_pipe) {
-        // We don't need to use `vk_gpu_idle_callback` because the only command
-        // that can access a VkPipeline, `vk_pass_run`, always flushes `p->cmd`.
-        vk_dev_callback(vk, VK_CB_FUNC(destroy_pipeline), vk, vk_wrap_handle(*out_pipe));
+        vk_gpu_idle_callback(gpu, VK_CB_FUNC(destroy_pipeline), vk,
+                             vk_wrap_handle(*out_pipe));
         *out_pipe = VK_NULL_HANDLE;
     }
 
@@ -325,7 +326,7 @@ pl_pass vk_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
         goto no_descriptors;
     if (num_desc > vk->props.limits.maxPerStageResources) {
         PL_ERR(gpu, "Pass with %d descriptors exceeds the maximum number of "
-               "per-stage resources %" PRIu32"!",
+               "per-stage resources %" PRIu32 "!",
                num_desc, vk->props.limits.maxPerStageResources);
         goto error;
     }
@@ -336,7 +337,7 @@ pl_pass vk_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
 
 #define NUM_DS (PL_ARRAY_SIZE(pass_vk->dss))
 
-    int dsSize[PL_DESC_TYPE_COUNT] = {0};
+    uint32_t dsSize[PL_DESC_TYPE_COUNT] = {0};
     VkDescriptorSetLayoutBinding *bindings = pl_calloc_ptr(tmp, num_desc, bindings);
 
     uint32_t max_tex = vk->props.limits.maxPerStageDescriptorSampledImages,
@@ -355,18 +356,37 @@ pl_pass vk_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
 
     for (int i = 0; i < num_desc; i++) {
         struct pl_desc *desc = &params->descriptors[i];
+        const struct vk_ycbcr_sampler *sampler = desc->sampler_signature
+            ? vk_ycbcr_sampler_find(gpu, desc->sampler_signature)
+            : NULL;
+        if (desc->sampler_signature && !sampler) {
+            PL_ERR(gpu, "Missing immutable YCbCr sampler");
+            goto error;
+        }
+        if (sampler && desc->address_mode != PL_TEX_ADDRESS_CLAMP) {
+            PL_ERR(gpu, "YCbCr textures require clamp-to-edge sampling");
+            goto error;
+        }
+        if (sampler && !sampler->samplers[desc->sample_mode]) {
+            PL_ERR(gpu, "YCbCr sampler does not support "
+                   "the requested reconstruction filter");
+            goto error;
+        }
         if (!(*dsLimits[desc->type])--) {
             PL_ERR(gpu, "Pass exceeds the maximum number of per-stage "
                    "descriptors of type %u!", (unsigned) desc->type);
             goto error;
         }
 
-        dsSize[desc->type]++;
+        dsSize[desc->type] += sampler ? sampler->descriptor_count : 1;
         bindings[i] = (VkDescriptorSetLayoutBinding) {
             .binding = desc->binding,
             .descriptorType = dsType[desc->type],
             .descriptorCount = 1,
             .stageFlags = stageFlags[params->type],
+            .pImmutableSamplers = sampler
+                ? &sampler->samplers[desc->sample_mode]
+                : NULL,
         };
     }
 
@@ -591,7 +611,7 @@ no_descriptors: ;
 
     // Create the graphics/compute pipeline
     VkPipeline *pipe = has_spec ? &pass_vk->base : &pass_vk->pipe;
-    VK(vk_recreate_pipelines(vk, pass, has_spec, VK_NULL_HANDLE, pipe));
+    VK(vk_recreate_pipelines(gpu, pass, has_spec, VK_NULL_HANDLE, pipe));
     pl_log_cpu_time(gpu->log, after_compilation, pl_clock_now(), "creating pipeline");
 
     // Update pipeline cache
@@ -664,6 +684,9 @@ static void vk_update_descriptor(pl_gpu gpu, struct vk_cmd *cmd, pl_pass pass,
     case PL_DESC_SAMPLED_TEX: {
         pl_tex tex = db.object;
         struct pl_tex_vk *tex_vk = PL_PRIV(tex);
+        const struct vk_ycbcr_sampler *sampler = desc->sampler_signature
+            ? vk_ycbcr_sampler_find(gpu, desc->sampler_signature)
+            : NULL;
 
         vk_tex_barrier(gpu, cmd, tex, shaderStages[pass->params.type],
                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
@@ -672,7 +695,9 @@ static void vk_update_descriptor(pl_gpu gpu, struct vk_cmd *cmd, pl_pass pass,
 
         VkDescriptorImageInfo *iinfo = &pass_vk->dsiinfo[idx];
         *iinfo = (VkDescriptorImageInfo) {
-            .sampler = p->samplers[db.sample_mode][db.address_mode],
+            .sampler = sampler
+                ? sampler->samplers[desc->sample_mode]
+                : p->samplers[db.sample_mode][db.address_mode],
             .imageView = tex_vk->view,
             .imageLayout = tex_vk->layout,
         };
@@ -799,7 +824,8 @@ static bool need_respec(pl_pass pass, const struct pl_pass_run_params *params)
     return false;
 }
 
-void vk_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+static void pass_run(pl_gpu gpu, const struct pl_pass_run_params *params,
+                     bool defer_submit)
 {
     struct pl_vk *p = PL_PRIV(gpu);
     struct vk_ctx *vk = p->vk;
@@ -812,12 +838,14 @@ void vk_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
     // Check if we need to re-specialize this pipeline
     if (need_respec(pass, params)) {
         pl_clock_t start = pl_clock_now();
-        VK(vk_recreate_pipelines(vk, pass, false, pass_vk->base, &pass_vk->pipe));
+        VK(vk_recreate_pipelines(gpu, pass, false, pass_vk->base, &pass_vk->pipe));
         pl_log_cpu_time(gpu->log, start, pl_clock_now(), "re-specializing shader");
     }
 
     if (!pass_vk->use_pushd) {
-        // Wait for a free descriptor set
+        // A pending command can own the descriptor sets we are waiting for.
+        if (!pass_vk->dmask && !CMD_SUBMIT(NULL))
+            goto error;
         while (!pass_vk->dmask) {
             PL_TRACE(gpu, "No free descriptor sets! ...blocking (slow path)");
             vk_poll_commands(vk, 10000000); // 10 ms
@@ -981,9 +1009,18 @@ void vk_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
     for (int i = 0; i < pass->params.num_descriptors; i++)
         vk_release_descriptor(gpu, cmd, pass, params->desc_bindings[i], i);
 
-    // submit this command buffer for better intra-frame granularity
-    CMD_SUBMIT(&cmd);
+    _end_cmd(gpu, &cmd, !defer_submit);
 
 error:
     return;
+}
+
+void vk_pass_run(pl_gpu gpu, const struct pl_pass_run_params *params)
+{
+    pass_run(gpu, params, false);
+}
+
+void vk_pass_run_deferred(pl_gpu gpu, const struct pl_pass_run_params *params)
+{
+    pass_run(gpu, params, true);
 }

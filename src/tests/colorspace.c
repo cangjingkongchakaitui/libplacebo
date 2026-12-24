@@ -1,5 +1,7 @@
 #include "utils.h"
 
+#include "colorspace.h"
+
 #define PL_CLAMP(x, l, h) ((x) < (l) ? (l) : (x) > (h) ? (h) : (x))
 #define INT(x, s) lroundf(PL_CLAMP(x, 0, 1) * s)
 
@@ -41,6 +43,35 @@ static void ycgco_r_to_rgb(float y, float cg, float co, float *r, float *g,
 
 int main()
 {
+    REQUIRE(pl_color_transfer_is_normalized_linear(PL_COLOR_TRC_LINEAR));
+    REQUIRE(pl_color_transfer_is_normalized_linear(PL_COLOR_TRC_LINEAR_HDR));
+    REQUIRE(!pl_color_transfer_is_normalized_linear(PL_COLOR_TRC_SCRGB));
+    const float peaks[] = {20, 203, 204, 1000};
+    for (int i = 0; i < PL_ARRAY_SIZE(peaks); i++) {
+        struct pl_color_space hdr = {
+            .primaries = PL_COLOR_PRIM_BT_2020,
+            .transfer = PL_COLOR_TRC_LINEAR_HDR,
+            .hdr.min_luma = 0.005f,
+            .hdr.max_luma = peaks[i],
+        };
+        REQUIRE(pl_color_space_is_hdr(&hdr));
+        REQUIRE(!pl_color_space_is_black_scaled(&hdr));
+        const float values[][3] = {{-0.25f, 0, 1}, {2, 10, 100}};
+        for (int j = 0; j < PL_ARRAY_SIZE(values); j++) {
+            float color[3];
+            memcpy(color, values[j], sizeof(color));
+            pl_color_linearize(&hdr, color);
+            REQUIRE(!memcmp(color, values[j], sizeof(color)));
+            pl_color_delinearize(&hdr, color);
+            REQUIRE(!memcmp(color, values[j], sizeof(color)));
+        }
+        struct pl_color_space pq = hdr;
+        pq.transfer = PL_COLOR_TRC_PQ;
+        struct pl_color_space hdr_target = {0}, pq_target = {0};
+        pl_color_space_infer_map(&hdr, &hdr_target);
+        pl_color_space_infer_map(&pq, &pq_target);
+        REQUIRE(pl_color_space_equal(&hdr_target, &pq_target));
+    }
     for (enum pl_color_system sys = 0; sys < PL_COLOR_SYSTEM_COUNT; sys++) {
         bool ycbcr = sys >= PL_COLOR_SYSTEM_BT_601 && sys <= PL_COLOR_SYSTEM_YCGCO_RO;
         REQUIRE_CMP(ycbcr, ==, pl_color_system_is_ycbcr_like(sys), "d");
@@ -74,17 +105,24 @@ int main()
             if (!pl_color_space_is_hdr(&csp) && trc != PL_COLOR_TRC_ST428)
                 REQUIRE_CMP(color[0] - 1e-6f, <=, peak, "f");
 
-            switch (trc) {
-            case PL_COLOR_TRC_V_LOG:
-            case PL_COLOR_TRC_S_LOG1:
-            case PL_COLOR_TRC_S_LOG2:
-                // FIXME: these don't currently round-trip on subzero values
-                break;
-            default:
-                pl_color_delinearize(&csp, color);
-                REQUIRE_FEQ(color[0], x, 1e-5f);
-                break;
-            }
+            // The log curves decode signals below their black to
+            // negative light, which the encodes clamp
+            if (color[0] < 0.0f)
+                continue;
+            pl_color_delinearize(&csp, color);
+            REQUIRE_FEQ(color[0], x, 1e-5f);
+        }
+
+        // Absolute black stays finite and below a dark gray, also with the
+        // default luminance range of the transfer
+        const struct pl_color_space def = { .transfer = trc };
+        float black[3] = { 0.0f, 0.0f, 0.0f };
+        float gray[3] = { 0.01f, 0.01f, 0.01f };
+        pl_color_delinearize(&def, black);
+        pl_color_delinearize(&def, gray);
+        for (int i = 0; i < 3; i++) {
+            REQUIRE(isfinite(black[i]));
+            REQUIRE_CMP(black[i], <, gray[i], "f");
         }
     }
 
@@ -161,6 +199,41 @@ int main()
     float xyz = pl_color_repr_normalize(&xyz12);
     REQUIRE_FEQ(xyz * (4095 << 4), 65535, 1e-7);
 
+    // XYZ decodes into DCI-P3 by default, or into the requested primaries
+    static const enum pl_color_primaries xyz_prims[] = {
+        PL_COLOR_PRIM_UNKNOWN,
+        PL_COLOR_PRIM_DCI_P3,
+        PL_COLOR_PRIM_BT_2020,
+        PL_COLOR_PRIM_BT_709,
+    };
+
+    for (int i = 0; i < PL_ARRAY_SIZE(xyz_prims); i++) {
+        struct pl_color_repr repr = {
+            .sys    = PL_COLOR_SYSTEM_XYZ,
+            .levels = PL_COLOR_LEVELS_FULL,
+        };
+
+        pl_transform3x3 tr = pl_color_repr_decode_ex(&repr, pl_color_repr_decode_params(
+            .primaries = xyz_prims[i],
+        ));
+
+        enum pl_color_primaries prim = PL_DEF(xyz_prims[i], PL_COLOR_PRIM_DCI_P3);
+        pl_matrix3x3 ref = pl_get_xyz2rgb_matrix(pl_raw_primaries_get(prim));
+        REQUIRE_CMP(repr.sys, ==, PL_COLOR_SYSTEM_RGB, "d");
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++)
+                REQUIRE_FEQ(tr.mat.m[r][c], ref.m[r][c], 1e-6);
+            REQUIRE_FEQ(tr.c[r], 0.0, 1e-6);
+        }
+
+        if (!xyz_prims[i]) {
+            // Ensure the legacy entrypoint matches the default
+            repr.sys = PL_COLOR_SYSTEM_XYZ;
+            pl_transform3x3 tr2 = pl_color_repr_decode(&repr, NULL);
+            REQUIRE_MEMEQ(&tr, &tr2, sizeof(tr));
+        }
+    }
+
     // Assume we uploaded a 10-bit source directly (unshifted) as a 16-bit
     // texture. This texture multiplication factor should make it behave as if
     // it was uploaded as a 10-bit texture instead.
@@ -168,6 +241,172 @@ int main()
     pc_repr.bits.sample_depth = 16;
     float pc10to16 = pl_color_repr_normalize(&pc_repr);
     REQUIRE_FEQ(pc10to16 * 1000/65535., 1000/1023., 1e-7);
+
+    // A full range signal normalized out of a deeper texture is a signal of
+    // its own depth, which the decoding needs for the chroma midpoint and the
+    // YCgCo-R ranges: the neutral codes decode to black
+    static const enum pl_color_system full_sys[] = {
+        PL_COLOR_SYSTEM_BT_709,
+        PL_COLOR_SYSTEM_YCGCO_RE,
+        PL_COLOR_SYSTEM_YCGCO_RO,
+    };
+    for (int s = 0; s < PL_ARRAY_SIZE(full_sys); s++) {
+        struct pl_color_repr repr = {
+            .sys    = full_sys[s],
+            .levels = PL_COLOR_LEVELS_FULL,
+            .bits   = { .sample_depth = 16, .color_depth = 10 },
+        };
+        // the nominal luma range of YCgCo-R has fewer bits than its chroma
+        const int white_luma = full_sys[s] == PL_COLOR_SYSTEM_YCGCO_RE ? 255
+                             : full_sys[s] == PL_COLOR_SYSTEM_YCGCO_RO ? 511
+                             : 1023;
+        float black[3] = { 0, 512 / 65535.f, 512 / 65535.f };
+        float white[3] = { white_luma / 65535.f, 512 / 65535.f, 512 / 65535.f };
+        float scale = pl_color_repr_normalize(&repr);
+        pl_transform3x3 tr = pl_color_repr_decode(&repr, NULL);
+        for (int c = 0; c < 3; c++) {
+            black[c] *= scale;
+            white[c] *= scale;
+        }
+        pl_transform3x3_apply(&tr, black);
+        pl_transform3x3_apply(&tr, white);
+        for (int c = 0; c < 3; c++) {
+            REQUIRE_FEQ(black[c], 0.0, 1e-6);
+            REQUIRE_FEQ(white[c], 1.0, 1e-6);
+        }
+        REQUIRE_CMP(repr.bits.sample_depth, ==, 10, "d");
+        REQUIRE_CMP(repr.bits.color_depth, ==, 10, "d");
+    }
+
+    // Unknown bits stay unknown, a missing sample depth is the color depth
+    struct pl_color_repr nobits = {
+        .sys    = PL_COLOR_SYSTEM_BT_709,
+        .levels = PL_COLOR_LEVELS_FULL,
+    };
+    REQUIRE_FEQ(pl_color_repr_normalize(&nobits), 1.0, 1e-7);
+    REQUIRE_CMP(nobits.bits.sample_depth, ==, 0, "d");
+    REQUIRE_CMP(nobits.bits.color_depth, ==, 0, "d");
+    for (int l = 0; l < 2; l++) {
+        struct pl_color_repr nosample = {
+            .sys    = PL_COLOR_SYSTEM_BT_709,
+            .levels = l ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED,
+            .bits   = { .color_depth = 10 },
+        };
+        REQUIRE_FEQ(pl_color_repr_normalize(&nosample), 1.0, 1e-7);
+        REQUIRE_CMP(nosample.bits.sample_depth, ==, 10, "d");
+        REQUIRE_CMP(nosample.bits.color_depth, ==, 10, "d");
+    }
+
+#ifdef PL_HAVE_DOVI
+    // The same for Dolby Vision, whose offsets are in units of the reshaped
+    // signal, the codes divided by 2^depth, which the reshaping scales the
+    // normalized signal to
+    static const struct pl_dovi_metadata dovi_black = {
+        .nonlinear_offset = { 16.0f / 256, 0.5f, 0.5f },
+        .nonlinear = { .m = {{ 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }} },
+    };
+    for (int depth = 10; depth <= 12; depth += 2) {
+        const struct pl_bit_encoding encodings[] = {
+            { depth, depth, 0 }, { 16, depth, 0 }, { 16, depth, 16 - depth },
+        };
+        for (int e = 0; e < PL_ARRAY_SIZE(encodings); e++) {
+            for (int stages = 0; stages <= 2; stages++) {
+                struct pl_color_repr repr = {
+                    .sys  = PL_COLOR_SYSTEM_DOLBYVISION,
+                    .bits = encodings[e],
+                    .dovi = &dovi_black,
+                };
+                const int codes[3] = {
+                    16 << (depth - 8), 128 << (depth - 8), 128 << (depth - 8),
+                };
+                float black[3];
+                for (int c = 0; c < 3; c++) {
+                    black[c] = ldexpf(codes[c], encodings[e].bit_shift) /
+                               ((1 << encodings[e].sample_depth) - 1);
+                }
+                for (int stage = 0; stage < stages; stage++) {
+                    float scale = pl_color_repr_normalize(&repr);
+                    for (int c = 0; c < 3; c++)
+                        black[c] *= scale;
+                }
+                int reshape_depth;
+                float scale = pl_color_repr_code_scale(&repr, &reshape_depth);
+                REQUIRE_CMP(reshape_depth, ==, depth, "d");
+                REQUIRE_CMP(repr.bits.sample_depth, ==, depth, "d");
+                REQUIRE_CMP(repr.bits.color_depth, ==, depth, "d");
+                pl_transform3x3 tr = pl_color_repr_decode(&repr, NULL);
+                for (int c = 0; c < 3; c++)
+                    black[c] *= ldexpf(scale, -reshape_depth);
+                pl_transform3x3_apply(&tr, black);
+                for (int c = 0; c < 3; c++)
+                    REQUIRE_FEQ(black[c], 0.0, 1e-6);
+            }
+        }
+    }
+#endif
+
+#define BITVALUES(N, a, b, c, d) {                              \
+    (a) / ((1LL << (N)) - 1.0f), (b) / ((1LL << (N)) - 1.0f),   \
+    (c) / ((1LL << (N)) - 1.0f), (d) / ((1LL << (N)) - 1.0f),   \
+}
+
+    // Test pl_color_repr_limits()
+    static const struct {
+        struct pl_color_repr repr;
+        float min[4], max[4];
+    } limit_tests[] = {
+        {
+            .repr.levels = PL_COLOR_LEVELS_LIMITED,
+            .min  = BITVALUES(8,  16,  16,  16,   0),
+            .max  = BITVALUES(8, 235, 240, 240, 255),
+        }, {
+            .repr.levels = PL_COLOR_LEVELS_LIMITED,
+            .repr.bits = { .color_depth = 10, .sample_depth = 16 },
+            .min  = BITVALUES(16,  64,  64,  64,    0),
+            .max  = BITVALUES(16, 940, 960, 960, 1023),
+        }, {
+            .repr.levels = PL_COLOR_LEVELS_LIMITED,
+            .repr.bits = { .color_depth = 10, .sample_depth = 16, .bit_shift = 6 },
+            .min  = BITVALUES(16,  4096,  4096,  4096,     0),
+            .max  = BITVALUES(16, 60160, 61440, 61440, 65472),
+        }, {
+            .repr.levels = PL_COLOR_LEVELS_LIMITED,
+            .repr.bits = { .color_depth = 16 },
+            .min  = BITVALUES(16,  4096,  4096,  4096,     0),
+            .max  = BITVALUES(16, 60160, 61440, 61440, 65535),
+        }, {
+            .repr.levels = PL_COLOR_LEVELS_FULL,
+            .repr.bits = { .color_depth = 10, .sample_depth = 16 },
+            .min  = BITVALUES(16,    0,    0,    0,    0),
+            .max  = BITVALUES(16, 1023, 1023, 1023, 1023),
+        }, {
+            .repr.sys  = PL_COLOR_SYSTEM_XYZ,
+            .repr.bits = { .sample_depth = 16, .color_depth = 12, .bit_shift = 4 },
+            .min  = BITVALUES(16,     0,     0,     0,     0),
+            .max  = BITVALUES(16, 65520, 65520, 65520, 65520),
+        }, {
+            .repr.sys  = PL_COLOR_SYSTEM_YCGCO_RE,
+            .repr.bits = { .color_depth = 10, .sample_depth = 16 },
+            .min  = BITVALUES(16,   0, 257, 257,    0),
+            .max  = BITVALUES(16, 255, 767, 767, 1023),
+        }, {
+            .repr.sys  = PL_COLOR_SYSTEM_YCGCO_RO,
+            .repr.bits = { .color_depth = 10, .sample_depth = 16 },
+            .min  = BITVALUES(16,   0,    1,    1,    0),
+            .max  = BITVALUES(16, 511, 1023, 1023, 1023),
+        },
+    };
+
+#undef BITVALUES
+
+    for (int i = 0; i < PL_ARRAY_SIZE(limit_tests); i++) {
+        float min[4], max[4];
+        pl_color_repr_limits(&limit_tests[i].repr, min, max);
+        for (int c = 0; c < 4; c++) {
+            REQUIRE_FEQ(min[c], limit_tests[i].min[c], 1e-6);
+            REQUIRE_FEQ(max[c], limit_tests[i].max[c], 1e-6);
+        }
+    }
 
     const struct pl_raw_primaries *bt709, *bt2020, *dcip3;
     bt709 = pl_raw_primaries_get(PL_COLOR_PRIM_BT_709);
@@ -182,6 +421,26 @@ int main()
     REQUIRE(pl_primaries_compatible(bt709, bt2020));
     REQUIRE(pl_primaries_compatible(bt2020, dcip3));
     REQUIRE(pl_primaries_compatible(bt709, dcip3));
+
+    for (enum pl_color_primaries p = 0; p < PL_COLOR_PRIM_COUNT; p++)
+        REQUIRE(pl_primaries_valid(pl_raw_primaries_get(p)));
+    struct pl_raw_primaries bad = {0};
+    REQUIRE(!pl_primaries_valid(&bad));
+    bad = *bt2020;
+    bad.white = bad.blue; // white point on a vertex
+    REQUIRE(!pl_primaries_valid(&bad));
+    bad = *bt2020;
+    bad.white.x = (bad.red.x + bad.green.x) / 2; // white point on an edge
+    bad.white.y = (bad.red.y + bad.green.y) / 2;
+    REQUIRE(!pl_primaries_valid(&bad));
+    bad = *bt2020;
+    bad.white.x = 0.1f; // white point outside the triangle
+    bad.white.y = 0.9f;
+    REQUIRE(!pl_primaries_valid(&bad));
+    bad = *bt2020;
+    bad.blue.x = (bad.red.x + bad.green.x) / 2; // collinear primaries
+    bad.blue.y = (bad.red.y + bad.green.y) / 2;
+    REQUIRE(!pl_primaries_valid(&bad));
 
     struct pl_raw_primaries bt709_2020 = pl_primaries_clip(bt709, bt2020);
     struct pl_raw_primaries bt2020_709 = pl_primaries_clip(bt2020, bt709);

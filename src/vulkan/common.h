@@ -46,14 +46,6 @@
 #define PL_VK_LOAD_FUN(inst, name, get_addr) \
     PL_VK_FUN(name) = (PFN_vk##name) get_addr(inst, "vk" #name);
 
-#ifndef VK_VENDOR_ID_NVIDIA
-#define VK_VENDOR_ID_NVIDIA 0x10DE
-#endif
-
-#ifndef VK_VENDOR_ID_APPLE
-#define VK_VENDOR_ID_APPLE 0x106B
-#endif
-
 // Shared struct used to hold vulkan context information
 struct vk_ctx {
     pl_mutex lock;
@@ -175,6 +167,7 @@ struct vk_ctx {
     PL_VK_FUN(CreateQueryPool);
     PL_VK_FUN(CreateRenderPass);
     PL_VK_FUN(CreateSampler);
+    PL_VK_FUN(CreateSamplerYcbcrConversion);
     PL_VK_FUN(CreateSemaphore);
     PL_VK_FUN(CreateShaderModule);
     PL_VK_FUN(CreateSwapchainKHR);
@@ -195,6 +188,7 @@ struct vk_ctx {
     PL_VK_FUN(DestroyQueryPool);
     PL_VK_FUN(DestroyRenderPass);
     PL_VK_FUN(DestroySampler);
+    PL_VK_FUN(DestroySamplerYcbcrConversion);
     PL_VK_FUN(DestroySemaphore);
     PL_VK_FUN(DestroyShaderModule);
     PL_VK_FUN(DestroySwapchainKHR);
@@ -216,6 +210,7 @@ struct vk_ctx {
     PL_VK_FUN(GetQueryPoolResults);
     PL_VK_FUN(GetSemaphoreFdKHR);
     PL_VK_FUN(GetSwapchainImagesKHR);
+    PL_VK_FUN(GetPastPresentationTimingGOOGLE);
     PL_VK_FUN(InvalidateMappedMemoryRanges);
     PL_VK_FUN(MapMemory);
     PL_VK_FUN(QueuePresentKHR);

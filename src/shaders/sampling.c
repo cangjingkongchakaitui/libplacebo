@@ -327,38 +327,9 @@ bool pl_shader_sample_bicubic(pl_shader sh, const struct pl_sample_src *src)
                  "will most likely result in nasty aliasing!");
     }
 
-    // Explanation of how bicubic scaling with only 4 texel fetches is done:
-    //   http://www.mate.tue.nl/mate/pdfs/10318.pdf
-    //   'Efficient GPU-Based Texture Interpolation using Uniform B-Splines'
-
+    ident_t fn = sh_bicubic(sh, tex, pt, 1.0f, 0.0f);
     sh_describe(sh, "bicubic");
-#pragma GLSL /* pl_shader_sample_bicubic */         \
-    vec4 color;                                     \
-    {                                               \
-    vec2 pos = $pos;                                \
-    vec2 size = vec2(textureSize($tex, 0));         \
-    vec2 frac  = fract(pos * size + vec2(0.5));     \
-    vec2 frac2 = frac * frac;                       \
-    vec2 inv   = vec2(1.0) - frac;                  \
-    vec2 inv2  = inv * inv;                         \
-    /* compute filter weights directly */           \
-    vec2 w0 = 1.0/6.0 * inv2 * inv;                 \
-    vec2 w1 = 2.0/3.0 - 0.5 * frac2 * (2.0 - frac); \
-    vec2 w2 = 2.0/3.0 - 0.5 * inv2  * (2.0 - inv);  \
-    vec2 w3 = 1.0/6.0 * frac2 * frac;               \
-    vec4 g = vec4(w0 + w1, w2 + w3);                \
-    vec4 h = vec4(w1, w3) / g + inv.xyxy;           \
-    h.xy -= vec2(2.0);                              \
-    /* sample four corners, then interpolate */     \
-    vec4 p = pos.xyxy + $pt.xyxy * h;               \
-    vec4 c00 = textureLod($tex, p.xy, 0.0);         \
-    vec4 c01 = textureLod($tex, p.xw, 0.0);         \
-    vec4 c0 = mix(c01, c00, g.y);                   \
-    vec4 c10 = textureLod($tex, p.zy, 0.0);         \
-    vec4 c11 = textureLod($tex, p.zw, 0.0);         \
-    vec4 c1 = mix(c11, c10, g.y);                   \
-    color = ${float:scale} * mix(c1, c0, g.x);      \
-    }
+#pragma GLSL vec4 color = ${float:scale} * $fn($pos);
 
     return true;
 }
@@ -380,9 +351,9 @@ bool pl_shader_sample_hermite(pl_shader sh, const struct pl_sample_src *src)
     vec4 color;                                          \
     {                                                    \
     vec2 pos  = $pos;                                    \
-    vec2 size = vec2(textureSize($tex, 0));              \
-    vec2 frac = fract(pos * size + vec2(0.5));           \
-    pos += $pt * (smoothstep(0.0, 1.0, frac) - frac);    \
+    vec2 size = vec2(${texSize: tex});                   \
+    vec2 fpos = fract(pos * size + vec2(0.5));           \
+    pos += $pt * (smoothstep(0.0, 1.0, fpos) - fpos);    \
     color = ${float:scale} * textureLod($tex, pos, 0.0); \
     }
 
@@ -406,7 +377,7 @@ bool pl_shader_sample_gaussian(pl_shader sh, const struct pl_sample_src *src)
     vec4 color;                                     \
     {                                               \
     vec2 pos  = $pos;                               \
-    vec2 size = vec2(textureSize($tex, 0));         \
+    vec2 size = vec2(${texSize: tex});              \
     vec2 off  = -fract(pos * size + vec2(0.5));     \
     vec2 off2 = -2.0 * off * off;                   \
     /* compute gaussian weights */                  \
@@ -447,7 +418,7 @@ bool pl_shader_sample_oversample(pl_shader sh, const struct pl_sample_src *src,
     vec4 color;                                          \
     {                                                    \
     vec2 pos = $pos;                                     \
-    vec2 size = vec2(textureSize($tex, 0));              \
+    vec2 size = vec2(${texSize: tex});                   \
     /* Round the position to the nearest pixel */        \
     vec2 fcoord = fract(pos * size - vec2(0.5));         \
     float rx = ${dynamic float:rx};                      \
@@ -635,7 +606,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
          "vec4 color = vec4(0.0);                       \n"
          "{                                             \n"
          "vec2 pos = "$", pt = "$";                     \n"
-         "vec2 size = vec2(textureSize("$", 0));        \n"
+         "vec2 size = vec2("$");                        \n"
          "vec2 fcoord = fract(pos * size - vec2(0.5));  \n"
          "vec2 base = pos - pt * fcoord;                \n"
          "vec2 center = base + pt * vec2(0.5);          \n"
@@ -643,7 +614,7 @@ bool pl_shader_sample_polar(pl_shader sh, const struct pl_sample_src *src,
          "float w, d, wsum = 0.0;                       \n"
          "int idx;                                      \n"
          "vec4 c;                                       \n",
-         pos, pt, src_tex);
+         pos, pt, sh_tex_size(sh, src_tex));
 
     bool use_ar = cfg.antiring > 0;
     if (use_ar) {
@@ -915,29 +886,29 @@ static void fill_ortho_lut(void *data, const struct sh_lut_params *params)
 {
     const struct sh_sampler_obj *obj = params->priv;
     pl_filter filt = obj->filter;
+    pl_assert(params->width * params->height * params->comps ==
+              SCALER_LUT_SIZE * filt->row_stride);
+    pl_assert(filt->params.row_stride_align == 4); // always 4 components
 
-    if (filt->radius == filt->radius_zero) {
-        // Main lobe covers entire radius, so all weights are positive, meaning
-        // we can use the linear resampling trick
-        for (int n = 0; n < SCALER_LUT_SIZE; n++) {
-            const float *weights = filt->weights + n * filt->row_stride;
-            float *row = (float *) data + n * filt->row_stride;
+    for (int n = 0; n < SCALER_LUT_SIZE; n++) {
+        const float *weights = filt->weights + n * filt->row_stride;
+        float *row = (float *) data + n * filt->row_stride;
+        if (filt->radius == filt->radius_zero) {
+            // Main lobe covers entire radius, so all weights are positive,
+            // meaning we can use the linear resampling trick
             pl_assert(filt->row_size % 2 == 0);
-            int i = 0;
-            for (; i < filt->row_size; i += 2) {
+            for (int i = 0; i < filt->row_size; i += 2) {
                 const float w0 = weights[i], w1 = weights[i+1];
                 assert(w0 + w1 >= 0.0f);
                 row[i] = w0 + w1;
                 row[i+1] = w1 / (w0 + w1);
             }
-            pl_assert(filt->params.row_stride_align == 4); // always 4 components
-            for (; i < filt->row_stride; i++)
-                row[i] = i >= 4 ? row[i - 4] : 0;
+        } else {
+            memcpy(row, weights, filt->row_size * sizeof(float));
         }
-    } else {
-        size_t entries = SCALER_LUT_SIZE * filt->row_stride;
-        pl_assert(params->width * params->height * params->comps == entries);
-        memcpy(data, filt->weights, entries * sizeof(float));
+
+        for (int i = filt->row_size; i < filt->row_stride; i++)
+            row[i] = i >= 4 ? row[i - 4] : 0;
     }
 }
 
@@ -1066,7 +1037,7 @@ bool pl_shader_sample_ortho2(pl_shader sh, const struct pl_sample_src *src,
     vec4 color = vec4(0.0, 0.0, 0.0, 1.0);                                      \
     {                                                                           \
     vec2 pos = $pos, pt = $pt;                                                  \
-    vec2 size = vec2(textureSize($src_tex, 0));                                 \
+    vec2 size = vec2(${texSize: src_tex});                                      \
     vec2 dir = vec2(${const float:dir[pass][0]}, ${const float: dir[pass][1]}); \
     pt *= dir;                                                                  \
     vec2 fcoord2 = fract(pos * size - vec2(0.5));                               \
@@ -1180,7 +1151,10 @@ void pl_shader_distort(pl_shader sh, pl_tex src_tex, int out_w, int out_h,
         .data = transform.c,
     });
 
-    // See pl_shader_sample_bicubic
+    ident_t bicubic = NULL_IDENT;
+    if (params->bicubic)
+        bicubic = sh_bicubic(sh, tex, pt, 1.0f, 0.0f);
+
     sh_describe(sh, "distortion");
 #pragma GLSL /* pl_shader_sample_distort */                 \
     vec4 color;                                             \
@@ -1188,26 +1162,7 @@ void pl_shader_distort(pl_shader sh, pl_tex src_tex, int out_w, int out_h,
     vec2 pos = $tf * $pos + $tf_c;                          \
     vec2 pt = $pt;                                          \
     @if (params->bicubic) {                                 \
-        vec2 size = vec2(textureSize($tex, 0));             \
-        vec2 frac  = fract(pos * size + vec2(0.5));         \
-        vec2 frac2 = frac * frac;                           \
-        vec2 inv   = vec2(1.0) - frac;                      \
-        vec2 inv2  = inv * inv;                             \
-        vec2 w0 = 1.0/6.0 * inv2 * inv;                     \
-        vec2 w1 = 2.0/3.0 - 0.5 * frac2 * (2.0 - frac);     \
-        vec2 w2 = 2.0/3.0 - 0.5 * inv2  * (2.0 - inv);      \
-        vec2 w3 = 1.0/6.0 * frac2 * frac;                   \
-        vec4 g = vec4(w0 + w1, w2 + w3);                    \
-        vec4 h = vec4(w1, w3) / g + inv.xyxy;               \
-        h.xy -= vec2(2.0);                                  \
-        vec4 p = pos.xyxy + pt.xyxy * h;                    \
-        vec4 c00 = textureLod($tex, p.xy, 0.0);             \
-        vec4 c01 = textureLod($tex, p.xw, 0.0);             \
-        vec4 c0 = mix(c01, c00, g.y);                       \
-        vec4 c10 = textureLod($tex, p.zy, 0.0);             \
-        vec4 c11 = textureLod($tex, p.zw, 0.0);             \
-        vec4 c1 = mix(c11, c10, g.y);                       \
-        color = mix(c1, c0, g.x);                           \
+        color = $bicubic(pos);                              \
     @} else {                                               \
         color = texture($tex, pos);                         \
     @}                                                      \

@@ -201,11 +201,17 @@ static bool detect_csp(struct pl_icc_object_t *icc)
     const float contrast = icc->csp.hdr.max_luma / icc->csp.hdr.min_luma;
     float best_errsum = 0.0f;
     for (enum pl_color_transfer trc = 1; trc < PL_COLOR_TRC_COUNT; trc++) {
+        // BT.1886 without a black level is a pure power of 2.4. Skip it, so
+        // we select PL_COLOR_TRC_GAMMA24 directly, instead of matching bt.1886
+        // first.
+        if (trc == PL_COLOR_TRC_BT_1886 && icc->csp.hdr.min_luma <= PL_COLOR_HDR_BLACK)
+            continue;
+
         struct pl_color_space ref = {
             .primaries = icc->csp.primaries,
             .transfer = trc,
             .hdr.max_luma = PL_COLOR_SDR_WHITE,
-            .hdr.min_luma = PL_COLOR_SDR_WHITE * contrast,
+            .hdr.min_luma = PL_COLOR_SDR_WHITE / contrast,
         };
 
         float errsum = 0.0f;
@@ -294,7 +300,7 @@ static bool detect_contrast(struct pl_icc_object_t *icc,
     float max_luma = params->max_luma;
     p->white = cmsReadTag(p->profile, cmsSigLuminanceTag);
     if (max_luma <= 0)
-        max_luma = p->white ? p->white->Y : PL_COLOR_SDR_WHITE;
+        max_luma = p->white && p->white->Y > 0 ? p->white->Y : PL_COLOR_SDR_WHITE;
 
     hdr->max_luma = max_luma;
     hdr->min_luma = p->black.Y * max_luma;
@@ -463,6 +469,7 @@ static bool icc_init(struct pl_icc_object_t *icc)
     // Hash all parameters affecting the generated 3DLUT
     p->lut_sig = CACHE_KEY_ICC_3DLUT;
     pl_hash_merge(&p->lut_sig, icc->signature);
+    pl_hash_merge(&p->lut_sig, icc->containing_primaries);
     pl_hash_merge(&p->lut_sig, params->intent);
     pl_hash_merge(&p->lut_sig, params->size_r);
     pl_hash_merge(&p->lut_sig, params->size_g);
@@ -548,6 +555,27 @@ pl_icc_object pl_icc_open(pl_log log, const struct pl_icc_profile *profile,
     if (cmsGetColorSpace(p->profile) != cmsSigRgbData) {
         PL_ERR(p, "Invalid ICC profile: not RGB");
         goto error;
+    }
+
+    // ICC v4 display profiles use D50 for the media white point, the display
+    // white is given by the chromatic adaptation matrix. LittleCMS scales by
+    // any other value on top of the adaptation. Without the matrix the media
+    // white point is the only record of the display white, so keep it then.
+    // See ICC.1:2022, sections 9.2.36 and 7.2.16.
+    if (cmsGetDeviceClass(p->profile) == cmsSigDisplayClass &&
+        cmsGetEncodedICCversion(p->profile) >= 0x04000000 &&
+        cmsReadTag(p->profile, cmsSigChromaticAdaptationTag))
+    {
+        const cmsCIEXYZ *white = cmsReadTag(p->profile, cmsSigMediaWhitePointTag);
+        const cmsCIEXYZ *d50 = cmsD50_XYZ();
+        const double tol = 0.5e-4; // PCS illuminant rounded to four decimal places
+        if (white && (fabs(white->X - d50->X) >= tol ||
+                      fabs(white->Y - d50->Y) >= tol ||
+                      fabs(white->Z - d50->Z) >= tol))
+        {
+            if (!cmsWriteTag(p->profile, cmsSigMediaWhitePointTag, d50))
+                goto error;
+        }
     }
 
     if (!icc_init(icc))
@@ -655,6 +683,10 @@ static void fill_lut(void *datap, const struct sh_lut_params *params, bool decod
             uint16_t *data = ((uint16_t *) datap) + offset;
             cmsDoTransform(tf, tmp, data, s_r);
 
+            // The transform does not write the extra channel
+            for (int r = 0; r < s_r; r++)
+                data[r * 4 + 3] = 0;
+
             if (!icc->params.force_bpc)
                 continue;
 
@@ -679,14 +711,48 @@ static void fill_lut(void *datap, const struct sh_lut_params *params, bool decod
     pl_free(tmp);
 }
 
+static void fill_lut_float(void *datap, const struct sh_lut_params *params,
+                           bool decode)
+{
+    const size_t size = params->width * params->height * params->depth * 4;
+    uint16_t *tmp = pl_calloc(NULL, size, sizeof(tmp[0]));
+    fill_lut(tmp, params, decode);
+
+    float *data = datap;
+    for (size_t i = 0; i < size; i++)
+        data[i] = tmp[i] / 65535.0f;
+    pl_free(tmp);
+}
+
 static void fill_decode(void *datap, const struct sh_lut_params *params)
 {
-    fill_lut(datap, params, true);
+    if (params->fmt->type == PL_FMT_FLOAT)
+        fill_lut_float(datap, params, true);
+    else
+        fill_lut(datap, params, true);
 }
 
 static void fill_encode(void *datap, const struct sh_lut_params *params)
 {
-    fill_lut(datap, params, false);
+    if (params->fmt->type == PL_FMT_FLOAT)
+        fill_lut_float(datap, params, false);
+    else
+        fill_lut(datap, params, false);
+}
+
+static pl_fmt find_lut_fmt(pl_gpu gpu)
+{
+    pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16, PL_FMT_CAP_LINEAR);
+    if (!fmt)
+        fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 32, PL_FMT_CAP_LINEAR);
+    return fmt;
+}
+
+static uint64_t lut_signature(uint64_t sig, pl_fmt fmt)
+{
+    if (fmt->type == PL_FMT_FLOAT)
+        pl_hash_merge(&sig, PL_FMT_FLOAT);
+    return sig;
 }
 
 static pl_cache get_cache(pl_icc_object icc, pl_shader sh)
@@ -702,7 +768,7 @@ void pl_icc_decode(pl_shader sh, pl_icc_object icc, pl_shader_obj *lut_obj,
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
 
-    pl_fmt fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_UNORM, 4, 16, 16, PL_FMT_CAP_LINEAR);
+    pl_fmt fmt = find_lut_fmt(SH_GPU(sh));
     if (!fmt) {
         SH_FAIL(sh, "Failed finding ICC 3DLUT texture format!");
         return;
@@ -717,7 +783,7 @@ void pl_icc_decode(pl_shader sh, pl_icc_object icc, pl_shader_obj *lut_obj,
         .height     = icc->params.size_g,
         .depth      = icc->params.size_b,
         .comps      = 4,
-        .signature  = p->lut_sig,
+        .signature  = lut_signature(p->lut_sig, fmt),
         .fill       = fill_decode,
         .cache      = get_cache(icc, sh),
         .priv       = (void *) icc,
@@ -757,7 +823,7 @@ void pl_icc_encode(pl_shader sh, pl_icc_object icc, pl_shader_obj *lut_obj)
     if (!sh_require(sh, PL_SHADER_SIG_COLOR, 0, 0))
         return;
 
-    pl_fmt fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_UNORM, 4, 16, 16, PL_FMT_CAP_LINEAR);
+    pl_fmt fmt = find_lut_fmt(SH_GPU(sh));
     if (!fmt) {
         SH_FAIL(sh, "Failed finding ICC 3DLUT texture format!");
         return;
@@ -772,7 +838,7 @@ void pl_icc_encode(pl_shader sh, pl_icc_object icc, pl_shader_obj *lut_obj)
         .height     = icc->params.size_g,
         .depth      = icc->params.size_b,
         .comps      = 4,
-        .signature  = ~p->lut_sig, // avoid confusion with decoding LUTs
+        .signature  = lut_signature(~p->lut_sig, fmt), // avoid confusion with decoding LUTs
         .fill       = fill_encode,
         .cache      = get_cache(icc, sh),
         .priv       = (void *) icc,

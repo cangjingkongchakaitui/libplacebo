@@ -18,24 +18,261 @@
 #include <math.h>
 
 #include "common.h"
+#include "colorspace.h"
 #include "filters.h"
 #include "hash.h"
 #include "shaders.h"
 #include "dispatch.h"
 
 #include <libplacebo/renderer.h>
+#include <libplacebo/shaders/motion.h>
 
 struct cached_frame {
     uint64_t signature;
     uint64_t params_hash; // for detecting `pl_render_params` changes
+    uint64_t content_id; // custom mixer rendered-pixel identity
+    uint64_t view_hash;
+    bool custom;
+    bool valid;
+    pl_source_peak_state peak_owner;
+    uint64_t peak_id;
+    struct pl_color_space view_color;
     struct pl_color_space color;
     struct pl_color_repr repr;
     struct pl_icc_profile profile;
     pl_rect2df crop;
+    float src_scale; // effective upscaling ratio relative to the input
     pl_tex tex;
     int comps;
     bool evict; // for garbage collection
 };
+
+struct source_peak_record {
+    pl_source_peak_state owner;
+    uint64_t id, presentation_id;
+    uint64_t before_segment, after_segment;
+    enum pl_source_peak_status status;
+    pl_shader_obj measurement;
+    struct sh_peak_result sample, before, after, presentation;
+    bool measure, sample_ready, before_valid, after_valid;
+    bool latched, delayed, target_relative;
+};
+
+struct pl_source_peak_state_t {
+    pl_log log;
+    pl_gpu gpu;
+    pl_renderer measurement_rr;
+    uint64_t epoch, current_id, committed_id, next_presentation_id;
+    uint64_t history_segment, next_segment_id;
+    struct pl_peak_detect_params params;
+    struct sh_peak_result history;
+    PL_ARRAY(struct source_peak_record) frames;
+    bool initialized, enabled, active;
+};
+
+pl_source_peak_state pl_source_peak_state_create(pl_log log, pl_gpu gpu)
+{
+    if (!gpu)
+        return NULL;
+    pl_source_peak_state state = pl_alloc_ptr(NULL, state);
+    *state = (struct pl_source_peak_state_t) {.log = log, .gpu = gpu};
+    return state;
+}
+
+static void source_peak_clear(pl_source_peak_state state)
+{
+    for (int i = 0; i < state->frames.num; i++)
+        pl_shader_obj_destroy(&state->frames.elem[i].measurement);
+    state->frames.num = 0;
+    state->history = (struct sh_peak_result) {0};
+    state->history_segment = 0;
+    state->current_id = state->committed_id = 0;
+    if (state->measurement_rr)
+        pl_renderer_reset_errors(state->measurement_rr, NULL);
+}
+
+void pl_source_peak_state_destroy(pl_source_peak_state *pstate)
+{
+    pl_source_peak_state state = *pstate;
+    if (!state)
+        return;
+    if (state->active) {
+        PL_ERR(state, "Cannot destroy a source peak state during rendering!");
+        return;
+    }
+    source_peak_clear(state);
+    pl_renderer_destroy(&state->measurement_rr);
+    pl_free_ptr(pstate);
+}
+
+bool pl_source_peak_state_reset(pl_source_peak_state state, uint64_t epoch)
+{
+    if (!state || state->active)
+        return false;
+    source_peak_clear(state);
+    state->epoch = epoch;
+    state->initialized = false;
+    return true;
+}
+
+static struct source_peak_record *source_peak_find(pl_source_peak_state state,
+                                                   uint64_t id)
+{
+    for (int i = 0; i < state->frames.num; i++) {
+        if (state->frames.elem[i].id == id)
+            return &state->frames.elem[i];
+    }
+    return NULL;
+}
+
+static bool source_peak_after(pl_source_peak_state state,
+                               struct source_peak_record *record)
+{
+    if (record->after_valid)
+        return true;
+    if (record->status == PL_SOURCE_PEAK_ERROR)
+        return false;
+    pl_assert(record->before_valid);
+    if (record->status == PL_SOURCE_PEAK_UNSUPPORTED) {
+        record->after = (struct sh_peak_result) {0};
+        record->after_segment = record->before_segment;
+        if (!record->after_segment) {
+            pl_assert(state->next_segment_id < UINT64_MAX);
+            record->after_segment = ++state->next_segment_id;
+        }
+        record->after_valid = true;
+        return true;
+    }
+    if (record->measure && !record->sample_ready) {
+        enum sh_peak_status status = sh_get_peak_measurement(record->measurement,
+                                                             true, &record->sample);
+        if (status != SH_PEAK_READY) {
+            if (status == SH_PEAK_ERROR)
+                record->status = PL_SOURCE_PEAK_ERROR;
+            return false;
+        }
+        record->sample_ready = true;
+        record->status = PL_SOURCE_PEAK_READY;
+        pl_shader_obj_destroy(&record->measurement);
+    }
+    record->after = record->before;
+    record->after_segment = 0;
+    if (record->measure) {
+        sh_peak_smooth(&record->after, &record->sample, &state->params);
+    } else {
+        record->after = (struct sh_peak_result) {0};
+    }
+    record->after_valid = true;
+    return true;
+}
+
+static bool source_render_error(const struct pl_source_peak_context *source,
+                                const char *reason, uint64_t id)
+{
+    pl_source_peak_state state = source->state;
+    const struct source_peak_record *record = source_peak_find(state, id);
+    PL_ERR(state, "Source render failed: %s (id=%llu status=%d epoch=%llu/%llu "
+           "current=%llu/%llu committed=%llu retire=%llu first_view=%llu)", reason,
+           (unsigned long long) id, record ? (int) record->status : -1,
+           (unsigned long long) source->epoch, (unsigned long long) state->epoch,
+           (unsigned long long) source->current_id,
+           (unsigned long long) state->current_id,
+           (unsigned long long) state->committed_id,
+           (unsigned long long) source->retire_before_id,
+           (unsigned long long) (source->ids ? source->ids[0] : 0));
+    return false;
+}
+
+static bool source_peak_prepare(const struct pl_source_peak_context *source,
+                                 uint64_t id)
+{
+    pl_source_peak_state state = source->state;
+    if (!state->initialized || source->epoch != state->epoch ||
+        source->current_id < state->current_id || !source->current_id)
+        return source_render_error(source, "clock/epoch", source->current_id);
+
+    if (!id)
+        return source_render_error(source, "view ID order", id);
+    struct source_peak_record *view = source_peak_find(state, id);
+    if (!view || view->status == PL_SOURCE_PEAK_ERROR)
+        return source_render_error(source, "view record unavailable", id);
+
+    struct sh_peak_result prefix = state->history;
+    uint64_t segment = state->history_segment;
+    for (int i = 0; i < state->frames.num; i++) {
+        struct source_peak_record *record = &state->frames.elem[i];
+        if (record->id > id)
+            break;
+        if (record->id <= state->committed_id)
+            continue;
+        if (!record->before_valid) {
+            record->before = prefix;
+            record->before_segment = segment;
+            record->before_valid = true;
+        }
+        if (record->id < id || !state->params.allow_delayed ||
+            record->status == PL_SOURCE_PEAK_UNSUPPORTED)
+        {
+            if (!source_peak_after(state, record))
+                return source_render_error(source, "peak measurement", record->id);
+            prefix = record->after;
+            segment = record->after_segment;
+        }
+    }
+
+    if (!view->latched || view->delayed != state->params.allow_delayed) {
+        if (!view->before_valid ||
+            (!state->params.allow_delayed && !source_peak_after(state, view)))
+            return source_render_error(source, "presentation snapshot", view->id);
+        view->presentation = view->status == PL_SOURCE_PEAK_UNSUPPORTED
+            ? (struct sh_peak_result) {0}
+            : state->params.allow_delayed ? view->before : view->after;
+        view->delayed = state->params.allow_delayed;
+        view->latched = true;
+        pl_assert(state->next_presentation_id < UINT64_MAX);
+        view->presentation_id = ++state->next_presentation_id;
+    }
+    return true;
+}
+
+static void source_peak_commit(const struct pl_source_peak_context *source)
+{
+    pl_source_peak_state state = source->state;
+    for (int i = 0; i < state->frames.num; i++) {
+        struct source_peak_record *record = &state->frames.elem[i];
+        if (record->id >= source->current_id)
+            break;
+        if (record->id > state->committed_id) {
+            pl_assert(record->after_valid);
+            state->history = record->after;
+            state->history_segment = record->after_segment;
+            state->committed_id = record->id;
+        }
+    }
+    state->current_id = source->current_id;
+    for (int i = 0; i < state->frames.num; ) {
+        struct source_peak_record *record = &state->frames.elem[i];
+        if (record->id < source->retire_before_id &&
+            record->id <= state->committed_id)
+        {
+            pl_shader_obj_destroy(&record->measurement);
+            PL_ARRAY_REMOVE_AT(state->frames, i);
+        } else {
+            i++;
+        }
+    }
+}
+
+bool pl_source_peak_get_hdr_metadata(pl_source_peak_state state,
+                                     uint64_t epoch, uint64_t id,
+                                     struct pl_hdr_metadata *metadata)
+{
+    if (!state || !state->initialized || epoch != state->epoch || !metadata)
+        return false;
+    struct source_peak_record *record = source_peak_find(state, id);
+    return record && record->latched && sh_peak_metadata(&record->presentation,
+                                                         metadata);
+}
 
 struct sampler {
     pl_shader_obj upscaler_state;
@@ -66,7 +303,13 @@ struct pl_renderer_t {
 
     // Shader resource objects and intermediate textures (FBOs)
     pl_shader_obj tone_map_state;
+    pl_shader_obj source_map_state;
+    struct sh_peak_result last_source_peak;
+    bool last_source_peak_valid;
+    pl_source_peak_state fallback_peak_owner;
+    uint64_t fallback_peak_segment;
     pl_shader_obj dither_state;
+    pl_shader_obj motion_state;
     pl_shader_obj grain_state[4];
     pl_shader_obj lut_state[3];
     pl_shader_obj icc_state[2];
@@ -85,6 +328,7 @@ struct pl_renderer_t {
     // Frame cache (for frame mixing / interpolation)
     PL_ARRAY(struct cached_frame) frames;
     PL_ARRAY(pl_tex) frame_fbos;
+    uint64_t rendered_id;
 
     // For debugging / logging purposes
     int prev_dither;
@@ -140,25 +384,27 @@ static void sampler_destroy(pl_renderer rr, struct sampler *sampler)
     pl_shader_obj_destroy(&sampler->downscaler_state);
 }
 
-void pl_renderer_destroy(pl_renderer *p_rr)
+static void renderer_uninit(pl_renderer rr)
 {
-    pl_renderer rr = *p_rr;
-    if (!rr)
-        return;
-
     // Free all intermediate FBOs
     for (int n = 0; n < PL_ARRAY_SIZE(rr->fbos); n++) {
         for (int i = 0; i < rr->fbos[n].num; i++)
             pl_tex_destroy(rr->gpu, &rr->fbos[n].elem[i]);
+        rr->fbos[n].num = 0;
     }
     for (int i = 0; i < rr->frames.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frames.elem[i].tex);
     for (int i = 0; i < rr->frame_fbos.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frame_fbos.elem[i]);
+    rr->frames.num = rr->frame_fbos.num = 0;
 
     // Free all shader resource objects
     pl_shader_obj_destroy(&rr->tone_map_state);
+    pl_shader_obj_destroy(&rr->source_map_state);
+    rr->last_source_peak_valid = false;
+    rr->fallback_peak_owner = NULL;
     pl_shader_obj_destroy(&rr->dither_state);
+    pl_shader_obj_destroy(&rr->motion_state);
     for (int i = 0; i < PL_ARRAY_SIZE(rr->lut_state); i++)
         pl_shader_obj_destroy(&rr->lut_state[i]);
     for (int i = 0; i < PL_ARRAY_SIZE(rr->grain_state); i++)
@@ -177,11 +423,34 @@ void pl_renderer_destroy(pl_renderer *p_rr)
         sampler_destroy(rr, &rr->samplers_el[i]);
 
     // Free fallback ICC profiles
-    for (int i = 0; i < PL_ARRAY_SIZE(rr->icc_fallback); i++)
+    for (int i = 0; i < PL_ARRAY_SIZE(rr->icc_fallback); i++) {
         pl_icc_close(&rr->icc_fallback[i].icc);
+        rr->icc_fallback[i].error = 0;
+    }
 
     pl_dispatch_destroy(&rr->dp);
+}
+
+void pl_renderer_destroy(pl_renderer *p_rr)
+{
+    pl_renderer rr = *p_rr;
+    if (!rr)
+        return;
+
+    renderer_uninit(rr);
     pl_free_ptr(p_rr);
+}
+
+void pl_renderer_reset(pl_renderer rr)
+{
+    if (!rr)
+        return;
+
+    renderer_uninit(rr);
+    rr->dp = pl_dispatch_create(rr->log, rr->gpu);
+    pl_assert(rr->dp);
+
+    pl_renderer_reset_errors(rr, NULL);
 }
 
 size_t pl_renderer_save(pl_renderer rr, uint8_t *out)
@@ -196,11 +465,17 @@ void pl_renderer_load(pl_renderer rr, const uint8_t *cache)
 
 void pl_renderer_flush_cache(pl_renderer rr)
 {
+    if (!rr)
+        return;
+
     for (int i = 0; i < rr->frames.num; i++)
         pl_tex_destroy(rr->gpu, &rr->frames.elem[i].tex);
     rr->frames.num = 0;
 
     pl_reset_detected_peak(rr->tone_map_state);
+    pl_motion_reset(rr->motion_state);
+    rr->last_source_peak_valid = false;
+    rr->fallback_peak_owner = NULL;
 }
 
 const struct pl_render_params pl_render_fast_params = { PL_RENDER_DEFAULTS };
@@ -343,6 +618,8 @@ struct pass_state {
     pl_renderer rr;
     const struct pl_render_params *params;
     struct pl_render_info info; // for info callback
+    struct source_peak_record *source_peak;
+    pl_shader_obj *color_map_state;
 
     // Represents the "current" image which we're in the process of rendering.
     // This is initially set by pass_read_image, and all of the subsequent
@@ -356,6 +633,7 @@ struct pass_state {
 
     // Integer version of `target.crop`. Semantically identical.
     pl_rect2d dst_rect;
+    struct pl_frame acquired_target; // before geometry/color normalization
 
     // Logical end-to-end rotation
     pl_rotation rotation;
@@ -379,11 +657,18 @@ struct pass_state {
     pl_fmt fbofmt[5];
     bool *fbos_used;
     bool need_peak_fbo; // need indirection for peak detection
+    bool custom_mixer; // draw reference overlays after custom frame mixing
+    bool borrowed_target; // subpasses do not release the outer pass's target
 
     // Map of acquired frames
     struct {
         bool target, image, prev, next, enhancement_layer;
     } acquired;
+
+    // Frames that had their `acquire_overlays` called
+    struct {
+        bool target, image;
+    } overlays_acquired;
 };
 
 static void find_fbo_format(struct pass_state *pass)
@@ -623,9 +908,11 @@ static struct sampler_info sample_src_info(struct pass_state *pass,
     }
 
     if (params->correct_subpixel_offsets) {
-        if (!info.dir_sep[0] && fabsf(src->rect.x0) > 1e-6f)
+        if (!info.dir_sep[0] &&
+            fabsf(src->rect.x0 - roundf(src->rect.x0)) > 1e-6f)
             info.dir_sep[0] = SAMPLER_UP;
-        if (!info.dir_sep[1] && fabsf(src->rect.y0) > 1e-6f)
+        if (!info.dir_sep[1] &&
+            fabsf(src->rect.y0 - roundf(src->rect.y0)) > 1e-6f)
             info.dir_sep[1] = SAMPLER_UP;
     }
 
@@ -700,6 +987,20 @@ static void dispatch_sampler(struct pass_state *pass, pl_shader sh,
     pl_shader_obj *lut = NULL;
     switch (info.dir) {
     case SAMPLER_NOOP:
+        // Plane sampling may also implement the main scaler via free sampling.
+        if (usage == SAMPLER_PLANE && !target_tex) {
+            const pl_rect2df rect = pass->ref_rect;
+            if (fabsf(pl_rect_w(rect)) != abs(pl_rect_w(pass->dst_rect)) ||
+                fabsf(pl_rect_h(rect)) != abs(pl_rect_h(pass->dst_rect)))
+                goto fallback;
+        }
+        // Preserve exact texel centers without hardware interpolation error.
+        if (src->rect.x0 == roundf(src->rect.x0) &&
+            src->rect.y0 == roundf(src->rect.y0))
+        {
+            pl_shader_sample_nearest(sh, src);
+            return;
+        }
         goto fallback;
     case SAMPLER_DOWN:
         lut = &sampler->downscaler_state;
@@ -794,35 +1095,57 @@ fallback:
     pl_shader_sample_direct(sh, src);
 }
 
+// also clamps to the range implied by `repr`, for non-float formats
 static void swizzle_color(pl_shader sh, int comps, const int comp_map[4],
-                          bool force_alpha)
+                          bool force_alpha, const struct pl_color_repr *repr,
+                          pl_fmt fmt)
 {
     ident_t orig = sh_fresh(sh, "orig_color");
     GLSL("vec4 "$" = color;                 \n"
          "color = vec4(0.0, 0.0, 0.0, 1.0); \n", orig);
 
+    // Floating point formats have no representable range to clamp to, and
+    // legitimately carry values outside of [0, 1] (e.g. scRGB, linear XYZ)
+    const bool clamp = fmt->type != PL_FMT_FLOAT;
+    float min[4], max[4];
+    pl_color_repr_limits(repr, min, max);
+
     static const int def_map[4] = {0, 1, 2, 3};
     comp_map = PL_DEF(comp_map, def_map);
 
     for (int c = 0; c < comps; c++) {
-        if (comp_map[c] >= 0)
-            GLSL("color[%d] = "$"[%d]; \n", c, orig, comp_map[c]);
+        const int idx = comp_map[c];
+        if (idx < 0)
+            continue;
+        if (clamp) {
+            GLSL("color[%d] = clamp("$"[%d], "$", "$"); \n",
+                 c, orig, idx, SH_FLOAT(min[idx]), SH_FLOAT(max[idx]));
+        } else {
+            GLSL("color[%d] = "$"[%d]; \n", c, orig, idx);
+        }
     }
 
     if (force_alpha)
-        GLSL("color.a = "$".a; \n", orig);
+        GLSL("color.a = clamp("$".a, 0.0, 1.0); \n", orig);
 }
 
 // `scale` adapts from `pass->dst_rect` to the plane being rendered to
 static void draw_overlays(struct pass_state *pass, pl_tex fbo,
                           int comps, const int comp_map[4],
                           const struct pl_overlay *overlays, int num,
-                          struct pl_color_space color, struct pl_color_repr repr,
+                          struct pl_color_space color,
+                          const struct pl_color_repr repr,
                           const pl_transform2x2 *output_shift)
 {
     pl_renderer rr = pass->rr;
     if (num <= 0 || (rr->errors & PL_RENDER_ERR_OVERLAY))
         return;
+
+    // XYZ is encoded in linear light, from the frame's tagged primaries
+    const struct pl_color_space fbo_color = color;
+    const bool encode_xyz = repr.sys == PL_COLOR_SYSTEM_XYZ;
+    if (encode_xyz)
+        color.transfer = PL_COLOR_TRC_LINEAR;
 
     enum pl_fmt_caps caps = fbo->params.format->caps;
     if (!(rr->errors & PL_RENDER_ERR_BLENDING) &&
@@ -979,10 +1302,12 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
         pl_color_space_infer_map(&ol_color, &target_color);
         if (image && pl_color_space_equal(&ol_color, &image->color)) {
             const struct pl_color_map_params *cmp = pass->params->color_map_params;
-            pl_shader_color_map_ex(sh, cmp, pl_color_map_args(
+            struct pl_color_map_params overlay_cmp = *PL_DEF(cmp, &pl_color_map_default_params);
+            overlay_cmp.visualize_lut = false;
+            pl_shader_color_map_ex(sh, &overlay_cmp, pl_color_map_args(
                 .src   = ol_color,
                 .dst   = color,
-                .state = &rr->tone_map_state,
+                .state = pass->color_map_state,
             ));
         } else {
             pl_shader_color_map_ex(sh, &osd_params, pl_color_map_args(ol.color, color));
@@ -991,13 +1316,18 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
             pl_icc_encode(sh, target->icc, &rr->icc_state[ICC_TARGET]);
 
         bool premul = repr.alpha == PL_ALPHA_PREMULTIPLIED;
-        pl_shader_encode_color(sh, &repr);
+        pl_shader_encode_color_ex(sh, pl_color_encode_args(
+            .repr      = &repr,
+            .primaries = color.primaries,
+        ));
+        if (encode_xyz)
+            pl_shader_delinearize(sh, &fbo_color);
         if (ol.mode == PL_OVERLAY_MONOCHROME) {
             GLSL("color.%s *= textureLod("$", coord, 0.0).r; \n",
                  premul ? "rgba" : "a", tex);
         }
 
-        swizzle_color(sh, comps, comp_map, true);
+        swizzle_color(sh, comps, comp_map, true, &repr, fbo->params.format);
 
         struct pl_blend_params blend_params = {
             .src_rgb = premul ? PL_BLEND_ONE : PL_BLEND_SRC_ALPHA,
@@ -1030,6 +1360,9 @@ static void draw_overlays(struct pass_state *pass, pl_tex fbo,
         }
     }
 }
+
+static void acquire_overlays(struct pass_state *pass, struct pl_frame *frame,
+                             bool *acquired);
 
 static pl_tex get_hook_tex(void *priv, int width, int height)
 {
@@ -1186,49 +1519,81 @@ hook_error:
     return ret;
 }
 
-static void hdr_update_peak(struct pass_state *pass)
+static bool unpremultiply_input(pl_shader sh, enum pl_color_transfer original,
+                                struct pl_color_space *color,
+                                struct pl_color_repr *repr)
 {
-    const struct pl_render_params *params = pass->params;
-    pl_renderer rr = pass->rr;
+    bool prelinearized = false;
+    if (pl_color_transfer_is_normalized_linear(color->transfer)) {
+        if (repr->alpha == PL_ALPHA_PREMULTIPLIED) {
+            // Premultiplication precedes scaling's transfer conversion.
+            color->transfer = original;
+            pl_shader_delinearize(sh, color);
+        } else {
+            prelinearized = true;
+        }
+    } else if (pl_color_transfer_is_normalized_linear(original)) {
+        pl_shader_linearize(sh, color);
+        color->transfer = PL_COLOR_TRC_LINEAR;
+    }
+    pl_shader_set_alpha(sh, repr, PL_ALPHA_INDEPENDENT);
+    return prelinearized;
+}
 
-    // Use pass->image than pass->img to deal with cases that input is HDR
-    // content but already linearized when scaling.
-    if (!params->peak_detect_params || !pl_color_space_is_hdr(&pass->image.color))
-        goto cleanup;
-
-    if (rr->errors & PL_RENDER_ERR_PEAK_DETECT)
-        goto cleanup;
-
-    if (pass->fbofmt[4] && !(pass->fbofmt[4]->caps & PL_FMT_CAP_STORABLE))
-        goto cleanup;
-
-    if (!rr->gpu->limits.max_ssbo_size)
-        goto cleanup;
-
-    float max_peak = pl_color_transfer_nominal_peak(pass->image.color.transfer) *
+static bool view_needs_peak(const struct pl_color_space *color,
+                             const struct pl_hdr_metadata *hdr,
+                             const struct pl_color_space *target,
+                             const struct pl_render_params *params)
+{
+    if (!params->peak_detect_params || !pl_color_space_is_hdr(color))
+        return false;
+    float max_peak = pl_color_transfer_nominal_peak(color->transfer) *
                      PL_COLOR_SDR_WHITE;
-    if (pass->image.color.transfer == PL_COLOR_TRC_HLG)
-        max_peak = pass->img.color.hdr.max_luma;
-    if (max_peak <= pass->target.color.hdr.max_luma + 1e-6)
-        goto cleanup; // no adaptation needed
+    if (color->transfer == PL_COLOR_TRC_HLG)
+        max_peak = hdr->max_luma;
+    // Linear HDR has no encoding bound. Its nominal white is not a peak.
+    if (!pl_color_transfer_is_normalized_linear(color->transfer) &&
+        max_peak <= target->hdr.max_luma + 1e-6)
+        return false; // no adaptation needed
 
-    if (pass->img.color.hdr.avg_pq_y)
-        goto cleanup; // DV metadata already present
+    if (pl_hdr_metadata_contains(hdr, PL_HDR_METADATA_HDR10PLUS) &&
+        pl_hdr_metadata_contains(hdr, PL_HDR_METADATA_CIE_Y))
+        return false; // metadata already present
 
     enum pl_hdr_metadata_type metadata = PL_HDR_METADATA_ANY;
     if (params->color_map_params)
         metadata = params->color_map_params->metadata;
 
     if (metadata && metadata != PL_HDR_METADATA_CIE_Y)
-        goto cleanup; // metadata will be unused
+        return false; // metadata will be unused
 
     const struct pl_color_map_params *cpars = params->color_map_params;
     bool uses_ootf = cpars && cpars->tone_mapping_function == &pl_tone_map_st2094_40;
-    if (uses_ootf && pass->img.color.hdr.ootf.num_anchors)
-        goto cleanup; // HDR10+ OOTF is being used
+    if (uses_ootf && hdr->ootf.num_anchors)
+        return false; // HDR10+ OOTF is being used
 
     if (params->lut && params->lut_type == PL_LUT_CONVERSION)
-        goto cleanup; // LUT handles tone mapping
+        return false; // LUT handles tone mapping
+
+    return true;
+}
+
+static void hdr_update_peak(struct pass_state *pass)
+{
+    const struct pl_render_params *params = pass->params;
+    pl_renderer rr = pass->rr;
+    if (pass->source_peak &&
+        pass->source_peak->status != PL_SOURCE_PEAK_UNSUPPORTED)
+        return; // source-time measurement and presentation are already selected
+    if (!view_needs_peak(&pass->image.color, &pass->img.color.hdr,
+                          &pass->target.color, params))
+        goto cleanup;
+    if (rr->errors & PL_RENDER_ERR_PEAK_DETECT)
+        goto cleanup;
+    if (pass->fbofmt[4] && !(pass->fbofmt[4]->caps & PL_FMT_CAP_STORABLE))
+        goto cleanup;
+    if (!rr->gpu->limits.max_ssbo_size)
+        goto cleanup;
 
     if (!pass->fbofmt[4] && !params->peak_detect_params->allow_delayed) {
         PL_WARN(rr, "Disabling peak detection because "
@@ -1238,8 +1603,43 @@ static void hdr_update_peak(struct pass_state *pass)
         goto cleanup;
     }
 
-    bool ok = pl_shader_detect_peak(img_sh(pass, &pass->img), pass->img.color,
-                                    &rr->tone_map_state, params->peak_detect_params);
+    pl_shader sh = img_sh(pass, &pass->img);
+    if (!params->peak_detect_params->allow_delayed && sh_can_snapshot(sh)) {
+        pl_shader measurement = pl_dispatch_begin(rr->dp);
+        if (!sh_snapshot(sh, measurement)) {
+            pl_dispatch_abort(rr->dp, &measurement);
+            PL_WARN(rr, "Failed snapshotting HDR peak detection shader.. disabling");
+            rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+            goto cleanup;
+        }
+        struct pl_color_space color = pass->img.color;
+        struct pl_color_repr repr = pass->img.repr;
+        unpremultiply_input(measurement, pass->image.color.transfer, &color, &repr);
+        bool ok = pl_shader_detect_peak(measurement, color, &rr->tone_map_state,
+                                        params->peak_detect_params);
+        if (ok) {
+            ok = pl_dispatch_compute(rr->dp, pl_dispatch_compute_params(
+                .shader = &measurement,
+                .width = pass->img.w,
+                .height = pass->img.h));
+        }
+        pl_dispatch_abort(rr->dp, &measurement);
+        if (!ok) {
+            PL_WARN(rr, "Failed dispatching HDR peak detection shader.. disabling");
+            rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
+            goto cleanup;
+        }
+        pass->need_peak_fbo = false;
+        return;
+    }
+    ident_t original = sh_fresh(sh, "peak_color");
+    GLSL("vec4 "$" = color; \n", original);
+    struct pl_color_space color = pass->img.color;
+    struct pl_color_repr repr = pass->img.repr;
+    unpremultiply_input(sh, pass->image.color.transfer, &color, &repr);
+    bool ok = pl_shader_detect_peak(sh, color, &rr->tone_map_state,
+                                    params->peak_detect_params);
+    GLSL("color = "$"; \n", original);
     if (!ok) {
         PL_WARN(rr, "Failed creating HDR peak detection shader.. disabling");
         rr->errors |= PL_RENDER_ERR_PEAK_DETECT;
@@ -1258,6 +1658,8 @@ cleanup:
 bool pl_renderer_get_hdr_metadata(pl_renderer rr,
                                   struct pl_hdr_metadata *metadata)
 {
+    if (rr->last_source_peak_valid)
+        return sh_peak_metadata(&rr->last_source_peak, metadata);
     return pl_get_detected_hdr_metadata(rr->tone_map_state, metadata);
 }
 
@@ -1342,9 +1744,11 @@ static bool plane_deband(struct pass_state *pass, struct img *img, float neutral
     // Divide the deband grain scale by the effective current colorspace nominal
     // peak, to make sure the output intensity of the grain is as independent
     // of the source as possible, even though it happens this early in the
-    // process (well before any linearization / output adaptation)
+    // process (well before any linearization / output adaptation). SDR signals
+    // peak at their reference white, whatever its luminance is.
     struct pl_deband_params dparams = *params->deband_params;
-    dparams.grain /= image->color.hdr.max_luma / PL_COLOR_SDR_WHITE;
+    if (pl_color_transfer_is_hdr(image->color.transfer))
+        dparams.grain /= image->color.hdr.max_luma / PL_COLOR_SDR_WHITE;
     memcpy(dparams.grain_neutral, neutral, sizeof(dparams.grain_neutral));
 
     img->tex = NULL;
@@ -1557,6 +1961,16 @@ static bool want_merge(struct pass_state *pass,
 
 static int frame_ref(const struct pl_frame *frame);
 
+static bool frame_needs_dovi_el(const struct pl_frame *image)
+{
+#ifdef PL_HAVE_DOVI
+    return image->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
+           image->repr.dovi && image->repr.dovi->nlq_active;
+#else
+    return false;
+#endif
+}
+
 #ifdef PL_HAVE_DOVI
 // Build a sub-shader that samples the enhancement layer planes and returns
 // the (color-repr-normalized) EL signal.
@@ -1602,8 +2016,9 @@ static pl_shader sample_el(struct pass_state *pass, const struct pl_frame *el)
     float rlx = lrx >= 1 ? roundf(lrx) : 1.0 / roundf(1.0 / lrx),
           rly = lry >= 1 ? roundf(lry) : 1.0 / roundf(1.0 / lry);
 
+    // The NLQ reads the EL planes as the integer codes they hold
     struct pl_color_repr el_repr = el->repr;
-    float el_scale = pl_color_repr_normalize(&el_repr);
+    float el_scale = pl_color_repr_code_scale(&el_repr, NULL);
 
 #pragma GLSL vec4 color = vec4(0.0), tmp;
 
@@ -1830,7 +2245,10 @@ static bool pass_read_image(struct pass_state *pass)
         }
     }
 
-    int bits = image->repr.bits.sample_depth;
+    // The neutral values are in the units of the normalized signal
+    struct pl_color_repr normalized = image->repr;
+    pl_color_repr_normalize(&normalized);
+    int bits = normalized.bits.sample_depth;
     float out_scale = bits ? (1llu << bits) / ((1llu << bits) - 1.0f) : 1.0f;
     float neutral_luma = 0.0, neutral_chroma = 0.5f * out_scale;
     if (pl_color_levels_guess(&image->repr) == PL_COLOR_LEVELS_LIMITED)
@@ -1914,12 +2332,14 @@ static bool pass_read_image(struct pass_state *pass)
          SH_FLOAT(neutral_luma), SH_FLOAT(neutral_chroma));
 
     // For quality reasons, explicitly drop subpixel offsets from the ref rect
-    // and re-add them as part of `pass->img.rect`, always rounding towards 0.
-    // Additionally, drop anamorphic subpixel mismatches.
+    // and re-add them as part of `pass->img.rect`, rounding to the nearest
+    // pixel. (Since the offset may be dropped entirely at 1:1 scale, rounding
+    // towards 0 would turn float error like 0.99999994 into a whole pixel
+    // shift.) Additionally, drop anamorphic subpixel mismatches.
     const pl_rect2df ref_rc = ref->img.rect;
     pl_rect2d ref_rounded;
-    ref_rounded.x0 = truncf(ref_rc.x0);
-    ref_rounded.y0 = truncf(ref_rc.y0);
+    ref_rounded.x0 = roundf(ref_rc.x0);
+    ref_rounded.y0 = roundf(ref_rc.y0);
     ref_rounded.x1 = ref_rounded.x0 + roundf(pl_rect_w(ref_rc));
     ref_rounded.y1 = ref_rounded.y0 + roundf(pl_rect_h(ref_rc));
 
@@ -2054,6 +2474,7 @@ static bool pass_read_image(struct pass_state *pass)
 
     if (needs_conversion) {
         if (pass->img.repr.sys == PL_COLOR_SYSTEM_XYZ) {
+            // XYZ is decoded in linear light, into the frame's tagged primaries
             pl_shader_linearize(sh, &pass->img.color);
             pass->img.color.transfer = PL_COLOR_TRC_LINEAR;
         }
@@ -2075,6 +2496,7 @@ static bool pass_read_image(struct pass_state *pass)
 #endif
         pl_shader_decode_color_ex(sh, pl_color_decode_args(
             .repr              = &pass->img.repr,
+            .primaries         = pass->img.color.primaries,
             .color_adjustment  = params->color_adjustment,
             .enhancement_layer = el_sh,
         ));
@@ -2161,7 +2583,10 @@ static bool pass_scale_main(struct pass_state *pass)
         goto done;
     }
 
-    if (info.type == SAMPLER_DIRECT && !need_fbo) {
+    if (info.type == SAMPLER_DIRECT && !need_fbo &&
+        src.rect.x0 == 0.0f && src.rect.y0 == 0.0f &&
+        src.rect.x1 == img->w && src.rect.y1 == img->h)
+    {
         img->w = src.new_w;
         img->h = src.new_h;
         img->rect = new_rect;
@@ -2180,9 +2605,11 @@ static bool pass_scale_main(struct pass_state *pass)
             use_linear = false; // linear HDR needs out-of-range signals
     }
 
-    if (!(use_linear || use_sigmoid) && img->color.transfer == PL_COLOR_TRC_LINEAR) {
+    if (!(use_linear || use_sigmoid) &&
+        pl_color_transfer_is_normalized_linear(img->color.transfer))
+    {
         img->color.transfer = image->color.transfer;
-        if (image->color.transfer == PL_COLOR_TRC_LINEAR)
+        if (pl_color_transfer_is_normalized_linear(image->color.transfer))
             img->color.transfer = PL_COLOR_TRC_GAMMA22; // arbitrary fallback
         pl_shader_delinearize(img_sh(pass, img), &img->color);
     }
@@ -2245,8 +2672,11 @@ static pl_tex get_feature_map(struct pass_state *pass)
         return NULL; // LUT handles tone mapping
 
     struct img *img = &pass->img;
-    if (!img_tex(pass, img))
+    bool snapshot = sh_can_snapshot(img->sh);
+    if (!snapshot && !img_tex(pass, img))
         return NULL;
+
+    pl_shader sh = NULL;
 
     const float ratio = cparams->contrast_smoothness;
     const int cr_w = ceilf(abs(pl_rect_w(pass->dst_rect)) / ratio);
@@ -2256,8 +2686,13 @@ static pl_tex get_feature_map(struct pass_state *pass)
     if (!inter_tex || !out_tex)
         goto error;
 
-    pl_shader sh = pl_dispatch_begin(rr->dp);
-    pl_shader_sample_direct(sh, pl_sample_src( .tex = img->tex ));
+    sh = pl_dispatch_begin(rr->dp);
+    if (snapshot) {
+        if (!sh_snapshot(img->sh, sh))
+            goto error;
+    } else {
+        pl_shader_sample_direct(sh, pl_sample_src( .tex = img->tex ));
+    }
     pl_shader_extract_features(sh, img->color);
     bool ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
         .shader = &sh,
@@ -2287,13 +2722,25 @@ static pl_tex get_feature_map(struct pass_state *pass)
     return out_tex;
 
 error:
+    pl_dispatch_abort(rr->dp, &sh);
     PL_ERR(rr, "Failed extracting luma for contrast recovery, disabling");
     rr->errors |= PL_RENDER_ERR_CONTRAST_RECOVERY;
     return NULL;
 }
 
+// Whether this is an XYZ target whose encoding is done by `pass_output_target`
+// in linear light, so that the preceding color mapping may directly produce
+// linear light. (LUTs which operate on the encoded target are excluded)
+static bool target_encodes_linear_xyz(const struct pl_frame *target)
+{
+    if (target->repr.sys != PL_COLOR_SYSTEM_XYZ)
+        return false;
+    enum pl_lut_type lut_type = guess_frame_lut_type(target, true);
+    return lut_type != PL_LUT_CONVERSION && lut_type != PL_LUT_NORMALIZED;
+}
+
 // Transforms image into the output color space (tone-mapping, ICC 3DLUT, etc)
-static void pass_convert_colors(struct pass_state *pass)
+static void pass_convert_colors(struct pass_state *pass, bool linear_output)
 {
     const struct pl_render_params *params = pass->params;
     const struct pl_frame *image = &pass->image;
@@ -2303,32 +2750,11 @@ static void pass_convert_colors(struct pass_state *pass)
     struct img *img = &pass->img;
     pl_shader sh = img_sh(pass, img);
 
-    bool prelinearized = false;
     bool need_conversion = true;
     assert(image->color.primaries == img->color.primaries);
-    if (img->color.transfer == PL_COLOR_TRC_LINEAR) {
-        if (img->repr.alpha == PL_ALPHA_PREMULTIPLIED) {
-            // Very annoying edge case: since prelinerization happens with
-            // premultiplied alpha, but color mapping happens with independent
-            // alpha, we need to go back to non-linear representation *before*
-            // alpha mode conversion, to avoid distortion
-            img->color.transfer = image->color.transfer;
-            pl_shader_delinearize(sh, &img->color);
-        } else {
-            prelinearized = true;
-        }
-    } else if (img->color.transfer != image->color.transfer) {
-        if (image->color.transfer == PL_COLOR_TRC_LINEAR) {
-            // Another annoying edge case: if the input is linear light, but we
-            // decide to un-linearize it for scaling purposes, we need to
-            // re-linearize before passing it into `pl_shader_color_map`
-            pl_shader_linearize(sh, &img->color);
-            img->color.transfer = PL_COLOR_TRC_LINEAR;
-        }
-    }
-
     // Do all processing in independent alpha, to avoid nonlinear distortions
-    pl_shader_set_alpha(sh, &img->repr, PL_ALPHA_INDEPENDENT);
+    bool prelinearized = unpremultiply_input(sh, image->color.transfer,
+                                             &img->color, &img->repr);
 
     // Apply color blindness simulation if requested
     if (params->cone_params)
@@ -2385,9 +2811,10 @@ static void pass_convert_colors(struct pass_state *pass)
         }
     }
 
+    const bool linear_xyz = target_encodes_linear_xyz(target);
     if (need_conversion) {
         struct pl_color_space target_csp = target->color;
-        if (target->icc)
+        if (target->icc || linear_xyz)
             target_csp.transfer = PL_COLOR_TRC_LINEAR;
 
         if (pass->need_peak_fbo && !img_tex(pass, img))
@@ -2395,16 +2822,20 @@ static void pass_convert_colors(struct pass_state *pass)
 
         // generate HDR feature map if required
         pl_tex feature_map = get_feature_map(pass);
-        sh = img_sh(pass, img); // `get_feature_map` dispatches previous shader
+        sh = img_sh(pass, img); // `get_feature_map` may dispatch the previous shader
 
         // current -> target
-        pl_shader_color_map_ex(sh, params->color_map_params, pl_color_map_args(
+        struct pl_color_map_args mapping = {
             .src           = image->color,
             .dst           = target_csp,
             .prelinearized = prelinearized,
-            .state         = &rr->tone_map_state,
+            .state         = pass->color_map_state,
             .feature_map   = feature_map,
-        ));
+        };
+        if (linear_output)
+            sh_color_map_to_linear(sh, params->color_map_params, &mapping);
+        else
+            pl_shader_color_map_ex(sh, params->color_map_params, &mapping);
 
         if (target->icc)
             pl_icc_encode(sh, target->icc, &rr->icc_state[ICC_TARGET]);
@@ -2415,11 +2846,16 @@ static void pass_convert_colors(struct pass_state *pass)
         pl_shader_custom_lut(sh, target->lut, &rr->lut_state[LUT_TARGET]);
 
     img->color = target->color;
+    if (linear_xyz)
+        img->color.transfer = PL_COLOR_TRC_LINEAR;
+    else if (linear_output)
+        img->color.transfer = PL_COLOR_TRC_LINEAR_HDR;
 }
 
 // Returns true if error diffusion was successfully performed
 static bool pass_error_diffusion(struct pass_state *pass, pl_shader *sh,
-                                 int new_depth, int comps, int out_w, int out_h)
+                                 int new_depth, float steps, int comps,
+                                 int out_w, int out_h)
 {
     const struct pl_render_params *params = pass->params;
     pl_renderer rr = pass->rr;
@@ -2452,7 +2888,7 @@ static bool pass_error_diffusion(struct pass_state *pass, pl_shader *sh,
         goto error;
 
     pl_shader dsh = pl_dispatch_begin(rr->dp);
-    if (!pl_shader_error_diffusion(dsh, &edpars)) {
+    if (!sh_error_diffusion(dsh, &edpars, steps)) {
         pl_dispatch_abort(rr->dp, &dsh);
         goto error;
     }
@@ -2625,8 +3061,48 @@ static uint8_t plane_comps(const struct pl_plane *plane,
     return comps;
 }
 
+static void encode_target(struct pass_state *pass, pl_shader sh,
+                          struct pl_color_repr *repr, struct img *img)
+{
+    const struct pl_frame *target = &pass->target;
+    pl_renderer rr = pass->rr;
+
+    // If the alpha mode is already applied, don't double-apply it
+    if (img->repr.alpha == repr->alpha || img->comps < 4) {
+        repr->alpha = PL_ALPHA_NONE;
+    } else {
+        // `pl_shader_encode_color` expects independent alpha
+        pl_shader_set_alpha(sh, &img->repr, PL_ALPHA_INDEPENDENT);
+    }
+
+    enum pl_lut_type lut_type = guess_frame_lut_type(target, true);
+    if (lut_type != PL_LUT_CONVERSION) {
+        if (repr->sys == PL_COLOR_SYSTEM_XYZ &&
+            !pl_color_transfer_is_normalized_linear(img->color.transfer))
+        {
+            // XYZ is encoded in linear light
+            pl_shader_linearize(sh, &img->color);
+            img->color.transfer = PL_COLOR_TRC_LINEAR;
+        }
+
+        pl_shader_encode_color_ex(sh, pl_color_encode_args(
+            .repr      = repr,
+            .primaries = target->color.primaries,
+        ));
+
+        if (repr->sys == PL_COLOR_SYSTEM_XYZ) {
+            // Apply the target transfer function (e.g. ST 428-1) to the XYZ
+            pl_shader_delinearize(sh, &target->color);
+            img->color.transfer = target->color.transfer;
+        }
+    }
+    if (lut_type == PL_LUT_NATIVE)
+        pl_shader_custom_lut(sh, target->lut, &rr->lut_state[LUT_TARGET]);
+}
+
 static void clear_target(struct pass_state *pass, const pl_tex background,
-                         float bg_scale, const struct pl_render_params *params)
+                         const struct img *bg_img,
+                         const struct pl_render_params *params)
 {
     pl_renderer rr = pass->rr;
     const struct pl_frame *target = &pass->target;
@@ -2644,7 +3120,9 @@ static void clear_target(struct pass_state *pass, const pl_tex background,
     case PL_CLEAR_TILES:
         pl_frame_clear_tiles(rr->gpu, target, params->tile_colors, params->tile_size);
         break;
-    case PL_CLEAR_BLUR:
+    case PL_CLEAR_BLUR:;
+        struct pl_color_repr bg_repr = target->repr;
+        const float bg_scale = pl_color_repr_normalize(&bg_repr);
         for (int p = 0; p < target->num_planes; p++) {
             const struct pl_plane *plane = &target->planes[p];
             pl_shader sh = pl_dispatch_begin(rr->dp);
@@ -2669,13 +3147,18 @@ static void clear_target(struct pass_state *pass, const pl_tex background,
                 .rect = rect,
             ));
 
+            struct pl_color_repr repr = bg_repr;
+            struct img img = *bg_img;
+            encode_target(pass, sh, &repr, &img);
+
             GLSL("color.%s *= vec%d(1.0 / "$"); \n",
                  params->blend_params ? "rgb" : "rgba",
                  params->blend_params ? 3 : 4,
                  SH_FLOAT(bg_scale));
 
             swizzle_color(sh, plane->components, plane->component_mapping,
-                          params->blend_params);
+                          params->blend_params, &target->repr,
+                          plane->texture->params.format);
 
             pl_dispatch_finish(rr->dp, pl_dispatch_params(
                 .shader         = &sh,
@@ -2703,13 +3186,20 @@ static void translate_srgb_color(float out_color[3], const float in_color[3],
     case PL_COLOR_TRC_GAMMA22:
         // Re-use input transfer curve to avoid small adaptations
         srgb.transfer = csp->transfer;
-        srgb.hdr.min_luma = csp->hdr.min_luma;
         break;
     default:
-        // In all other cases, use infinite contrast sRGB, to avoid unwanted
-        // black level changes
-        srgb.hdr.min_luma = PL_COLOR_HDR_BLACK;
         break;
+    }
+
+    // The colors are display-referred, so on SDR targets map sRGB extremes
+    // onto the target extremes, regardless of the target's absolute luminance
+    if (!pl_color_transfer_is_hdr(csp->transfer)) {
+        srgb.hdr.min_luma = csp->hdr.min_luma;
+        srgb.hdr.max_luma = csp->hdr.max_luma;
+    } else {
+        // On HDR targets, use infinite contrast sRGB instead, to avoid
+        // unwanted black level changes
+        srgb.hdr.min_luma = PL_COLOR_HDR_BLACK;
     }
 
     memcpy(out_color, in_color, sizeof(float[3]));
@@ -2723,8 +3213,8 @@ static void translate_srgb_color(float out_color[3], const float in_color[3],
 static bool pass_output_target(struct pass_state *pass)
 {
     const struct pl_render_params *params = pass->params;
-    const struct pl_frame *image = &pass->image;
-    const struct pl_frame *target = &pass->target;
+    struct pl_frame *image = &pass->image;
+    struct pl_frame *target = &pass->target;
     const struct pl_plane *ref = &target->planes[pass->dst_ref];
     pl_renderer rr = pass->rr;
 
@@ -2732,6 +3222,7 @@ static bool pass_output_target(struct pass_state *pass)
 
     bool need_clear = pl_frame_is_cropped(target);
     pl_tex border_tex = NULL;
+    const struct img border_img = *img;
     if (need_clear && params->border == PL_CLEAR_BLUR &&
         !(rr->errors & PL_RENDER_ERR_BLUR))
     {
@@ -2749,39 +3240,53 @@ static bool pass_output_target(struct pass_state *pass)
         }
     }
 
-    if (params->corner_rounding > 0.0f) {
-        const float out_w2 = fabsf(pl_rect_w(target->crop)) / 2.0f;
-        const float out_h2 = fabsf(pl_rect_h(target->crop)) / 2.0f;
-        const float radius = fminf(params->corner_rounding, 1.0f) *
-                             fminf(out_w2, out_h2);
-        const struct pl_rect2df relpos = {
-            .x0 = -out_w2, .y0 = -out_h2,
-            .x1 =  out_w2, .y1 =  out_h2,
-        };
-
+    // All of these act as an alpha mask applied on top of the image
+    const float opacity = 1.0f - PL_CLAMP(params->transparency, 0.0f, 1.0f);
+    const bool shaped = params->corner_rounding > 0.0f || params->edge_feather > 0.0f;
+    if (shaped || opacity < 1.0f) {
         pl_shader sh = img_sh(pass, img);
-        GLSL("float radius = "$";                           \n"
-             "vec2 size2 = vec2("$", "$");                  \n"
-             "vec2 relpos = "$";                            \n"
-             "vec2 rd = abs(relpos) - size2 + vec2(radius); \n"
-             "float rdist = length(max(rd, 0.0)) - radius;  \n"
-             "float border = smoothstep(2.0f, 0.0f, rdist); \n",
-             SH_FLOAT_DYN(radius),
-             SH_FLOAT_DYN(out_w2), SH_FLOAT_DYN(out_h2),
-             sh_attr_vec2(sh, "relpos", &relpos));
+        GLSL("float mask = "$"; \n", SH_FLOAT_DYN(opacity));
+
+        if (shaped) {
+            const float out_w2 = fabsf(pl_rect_w(target->crop)) / 2.0f;
+            const float out_h2 = fabsf(pl_rect_h(target->crop)) / 2.0f;
+            const float radius = fminf(params->corner_rounding, 1.0f) *
+                                 fminf(out_w2, out_h2);
+            const float feather = PL_CLAMP(params->edge_feather, 0.0f,
+                                           fminf(out_w2, out_h2));
+            const struct pl_rect2df relpos = {
+                .x0 = -out_w2, .y0 = -out_h2,
+                .x1 =  out_w2, .y1 =  out_h2,
+            };
+
+            // Signed distance to the rounded edge, negative inside, so the
+            // feather can fade in from the edge towards the center
+            GLSL("float radius = "$";                           \n"
+                 "float feather = "$";                          \n"
+                 "vec2 size2 = vec2("$", "$");                  \n"
+                 "vec2 relpos = "$";                            \n"
+                 "vec2 rd = abs(relpos) - size2 + vec2(radius); \n"
+                 "float rdist = length(max(rd, 0.0))            \n"
+                 "            + min(max(rd.x, rd.y), 0.0)       \n"
+                 "            - radius;                         \n"
+                 "mask *= smoothstep(2.0f, -feather, rdist);    \n",
+                 SH_FLOAT_DYN(radius), SH_FLOAT_DYN(feather),
+                 SH_FLOAT_DYN(out_w2), SH_FLOAT_DYN(out_h2),
+                 sh_attr_vec2(sh, "relpos", &relpos));
+        }
 
         switch (img->repr.alpha) {
         case PL_ALPHA_UNKNOWN:
         case PL_ALPHA_NONE:
-            GLSL("color.a = border; \n");
+            GLSL("color.a = mask; \n");
             img->repr.alpha = PL_ALPHA_INDEPENDENT;
             img->comps = 4;
             break;
         case PL_ALPHA_INDEPENDENT:
-            GLSL("color.a *= border; \n");
+            GLSL("color.a *= mask; \n");
             break;
         case PL_ALPHA_PREMULTIPLIED:
-            GLSL("color *= border; \n");
+            GLSL("color *= mask; \n");
             break;
         case PL_ALPHA_MODE_COUNT:
             pl_unreachable();
@@ -2867,7 +3372,7 @@ static bool pass_output_target(struct pass_state *pass)
         switch (background) {
         case PL_CLEAR_COLOR:;
             float bg_color[3];
-            translate_srgb_color(bg_color, params->background_color, &target->color);
+            translate_srgb_color(bg_color, params->background_color, &img->color);
             GLSL("color += (1.0 - color.a) * vec4("$", "$", "$", "$"); \n",
                  SH_FLOAT(bg_color[0]),
                  SH_FLOAT(bg_color[1]),
@@ -2882,11 +3387,11 @@ static bool pass_output_target(struct pass_state *pass)
             static const float zero[2][3] = {0};
             float color[2][3];
             if (memcmp(params->tile_colors, zero, sizeof(zero)) == 0) {
-                translate_srgb_color(color[0], pl_render_default_params.tile_colors[0], &target->color);
-                translate_srgb_color(color[1], pl_render_default_params.tile_colors[1], &target->color);
+                translate_srgb_color(color[0], pl_render_default_params.tile_colors[0], &img->color);
+                translate_srgb_color(color[1], pl_render_default_params.tile_colors[1], &img->color);
             } else {
-                translate_srgb_color(color[0], params->tile_colors[0], &target->color);
-                translate_srgb_color(color[1], params->tile_colors[1], &target->color);
+                translate_srgb_color(color[0], params->tile_colors[0], &img->color);
+                translate_srgb_color(color[1], params->tile_colors[1], &img->color);
             }
 
             GLSL("vec2 outcoord = gl_FragCoord.xy * "$";                    \n"
@@ -2912,24 +3417,7 @@ static bool pass_output_target(struct pass_state *pass)
     struct pl_color_repr repr = target->repr;
     float scale = pl_color_repr_normalize(&repr);
 
-    // If the alpha mode is already applied, don't double-apply it
-    if (img->repr.alpha == repr.alpha || img->comps < 4) {
-        repr.alpha = PL_ALPHA_NONE;
-    } else {
-        // `pl_shader_encode_color` expects independent alpha
-        pl_shader_set_alpha(sh, &img->repr, PL_ALPHA_INDEPENDENT);
-    }
-
-    enum pl_lut_type lut_type = guess_frame_lut_type(target, true);
-    if (lut_type != PL_LUT_CONVERSION) {
-        pl_shader_encode_color(sh, &repr);
-        if (repr.sys == PL_COLOR_SYSTEM_XYZ) {
-            img->color.transfer = PL_COLOR_TRC_ST428;
-            pl_shader_delinearize(sh, &img->color);
-        }
-    }
-    if (lut_type == PL_LUT_NATIVE)
-        pl_shader_custom_lut(sh, target->lut, &rr->lut_state[LUT_TARGET]);
+    encode_target(pass, sh, &repr, img);
 
     // Rotation handling
     if (pass->rotation % PL_ROTATION_180 == PL_ROTATION_90) {
@@ -2946,7 +3434,7 @@ static bool pass_output_target(struct pass_state *pass)
          flipped_y = dst_rect.y1 < dst_rect.y0;
 
     if (need_clear)
-        clear_target(pass, border_tex, scale, params);
+        clear_target(pass, border_tex, &border_img, params);
 
     for (int p = 0; p < target->num_planes; p++) {
         const struct pl_plane *plane = &target->planes[p];
@@ -3029,11 +3517,28 @@ static bool pass_output_target(struct pass_state *pass)
 
         }
 
+        // The sample grid of the texture, as seen by the shader. Note that
+        // SNORM normalizes to [-1, 1], so we subtract one bit
+        enum pl_fmt_type type = plane->texture->params.format->type;
+        const int sample_depth = PL_DEF(target->repr.bits.sample_depth,
+                                        target->repr.bits.color_depth);
+        const bool snap = sample_depth && type != PL_FMT_FLOAT;
+        float grid = 0.0f;
+        if (snap) {
+            const bool snorm = type == PL_FMT_SNORM;
+            const int bit_shift = target->repr.bits.bit_shift;
+            grid = ((1ull << (sample_depth - snorm)) - 1) /
+                    (float) (1ull << bit_shift);
+        }
+
         // Ignore dithering for > 16-bit outputs by default, since it makes
         // little sense to do so (and probably just adds errors)
         int depth = target->repr.bits.color_depth, applied_dither = 0;
         if (depth && (depth < 16 || params->force_dither)) {
-            if (pass_error_diffusion(pass, &sh, depth, plane->components,
+            // Dither onto the sample grid, which is not 2^depth - 1 steps for
+            // limited range codes in a deeper texture (shifted, not scaled)
+            const float steps = snap ? grid / scale : ldexpf(1.0f, depth) - 1.0f;
+            if (pass_error_diffusion(pass, &sh, depth, steps, plane->components,
                                      rx1 - rx0, ry1 - ry0))
             {
                 applied_dither = depth;
@@ -3041,7 +3546,7 @@ static bool pass_output_target(struct pass_state *pass)
                 struct pl_dither_params dparams = *params->dither_params;
                 if (!params->disable_dither_gamma_correction)
                     dparams.transfer = target->color.transfer;
-                pl_shader_dither(sh, depth, &rr->dither_state, &dparams);
+                sh_dither(sh, depth, steps, &rr->dither_state, &dparams);
                 applied_dither = depth;
             }
         }
@@ -3055,25 +3560,17 @@ static bool pass_output_target(struct pass_state *pass)
             rr->prev_dither = applied_dither;
         }
 
-        const char *comps = params->blend_params ? "rgb" : "rgba";
-        const int num_comps = params->blend_params ? 3 : 4;
-        const int bit_shift = target->repr.bits.bit_shift;
-        const int sample_depth = PL_DEF(target->repr.bits.sample_depth,
-                                        target->repr.bits.color_depth);
-        // Snap MSB-aligned formats (e.g. P010) to the sample grid, so the unused
-        // low bits are zero instead of carrying sub-LSB error.
-        if (bit_shift > 0 && bit_shift < sample_depth) {
-            const float grid = ((1ull << sample_depth) - 1) /
-                               (float) (1ull << bit_shift);
+        if (snap) {
+            // Snap MSB-aligned formats (e.g. P010) to the sample grid, so the
+            // unused low bits are zero instead of carrying sub-LSB error
+            const char *comps = params->blend_params ? "rgb" : "rgba";
             GLSL("color.%s = round(color.%s * "$") * "$"; \n",
                  comps, comps, SH_FLOAT(grid / scale), SH_FLOAT(1.0f / grid));
-        } else {
-            GLSL("color.%s *= vec%d(1.0 / "$"); \n",
-                 comps, num_comps, SH_FLOAT(scale));
         }
 
         swizzle_color(sh, plane->components, plane->component_mapping,
-                      params->blend_params);
+                      params->blend_params, &target->repr,
+                      plane->texture->params.format);
 
         pl_rect2d plane_rect = {
             .x0 = flipped_x ? rx1 : rx0,
@@ -3105,13 +3602,15 @@ static bool pass_output_target(struct pass_state *pass)
         if (!ok)
             return false;
 
-        if (pass->info.stage != PL_RENDER_STAGE_BLEND) {
+        if (pass->info.stage != PL_RENDER_STAGE_BLEND || pass->custom_mixer) {
+            acquire_overlays(pass, image, &pass->overlays_acquired.image);
             draw_overlays(pass, plane->texture, plane->components,
                           plane->component_mapping, image->overlays,
                           image->num_overlays, target->color, target->repr,
                           &tscale);
         }
 
+        acquire_overlays(pass, target, &pass->overlays_acquired.target);
         draw_overlays(pass, plane->texture, plane->components,
                       plane->component_mapping, target->overlays,
                       target->num_overlays, target->color, target->repr,
@@ -3170,13 +3669,15 @@ static bool validate_structs(pl_renderer rr,
 {
     // Rendering to/from a frame with no planes is technically allowed, but so
     // pointless that it's more likely to be a user error worth catching.
-    require(target->num_planes > 0 && target->num_planes <= PL_MAX_PLANES);
-    for (int i = 0; i < target->num_planes; i++)
-        validate_plane(target->planes[i], renderable);
-    require(!pl_rect_w(target->crop) == !pl_rect_h(target->crop));
-    require(target->num_overlays >= 0);
-    for (int i = 0; i < target->num_overlays; i++)
-        validate_overlay(target->overlays[i]);
+    if (target) {
+        require(target->num_planes > 0 && target->num_planes <= PL_MAX_PLANES);
+        for (int i = 0; i < target->num_planes; i++)
+            validate_plane(target->planes[i], renderable);
+        require(!pl_rect_w(target->crop) == !pl_rect_h(target->crop));
+        require(target->num_overlays >= 0);
+        for (int i = 0; i < target->num_overlays; i++)
+            validate_overlay(target->overlays[i]);
+    }
 
     if (!image)
         return true;
@@ -3201,6 +3702,26 @@ static bool validate_structs(pl_renderer rr,
 
 error:
     return false;
+}
+
+static void acquire_overlays(struct pass_state *pass, struct pl_frame *frame,
+                             bool *acquired)
+{
+    pl_renderer rr = pass->rr;
+    if (!frame->acquire_overlays || *acquired)
+        return;
+
+    *acquired = true;
+    if (!frame->acquire_overlays(rr->gpu, frame))
+        goto error;
+
+    require(frame->num_overlays >= 0);
+    for (int i = 0; i < frame->num_overlays; i++)
+        validate_overlay(frame->overlays[i]);
+    return;
+
+error:
+    frame->num_overlays = 0;
 }
 
 // returns index
@@ -3317,14 +3838,43 @@ static void fix_refs_and_rects(struct pass_state *pass)
     };
 }
 
+// For PL_COLOR_SYSTEM_XYZ frames, `color.primaries` denotes the RGB color
+// space that the (device-independent) XYZ tristimulus values are decoded into
+// or encoded from. In particular, this decides which XYZ value is treated as
+// reference white, and thus what chromatic adaptation is applied towards the
+// display. See `pl_color_repr_decode_params.primaries`.
+static void infer_xyz_color(struct pl_color_space *color)
+{
+    if (pl_color_transfer_is_normalized_linear(color->transfer)) {
+        // Linear light XYZ (e.g. scene-referred camera data) is D65-referenced
+        // by convention. Honor explicitly tagged primaries, and otherwise
+        // default to a wide D65 gamut, to avoid needlessly limiting the
+        // (unbounded) XYZ gamut during gamut mapping.
+        if (!color->primaries)
+            color->primaries = PL_COLOR_PRIM_BT_2020;
+    } else {
+        // Anything else is assumed to be DCDM X'Y'Z' (SMPTE ST 428-1): a 2.6
+        // gamma encoding mastered on a reference projector with DCI white, so
+        // decode it into DCI-P3 and let the color mapping adapt the DCI white
+        // point towards the display. This deliberately overrides any tagged
+        // primaries, since in practice they are meaningless for DCDM (e.g.
+        // BT.709 fallbacks, or lavu's mapping of ST 428-1 to CIE 1931 RGB).
+        color->primaries = PL_COLOR_PRIM_DCI_P3;
+        color->transfer = PL_COLOR_TRC_ST428;
+    }
+}
+
 static void fix_frame(struct pl_frame *frame)
 {
     pl_tex tex = frame->planes[frame_ref(frame)].texture;
 
-    if (frame->repr.sys == PL_COLOR_SYSTEM_XYZ) {
-        // XYZ is implicity converted to linear DCI-P3 in pl_color_repr_decode
-        frame->color.primaries = PL_COLOR_PRIM_DCI_P3;
-        frame->color.transfer = PL_COLOR_TRC_ST428;
+    if (frame->repr.sys == PL_COLOR_SYSTEM_XYZ)
+        infer_xyz_color(&frame->color);
+    else if (frame->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) {
+        // RPU decoding always produces BT.2020-referred PQ RGB, independently
+        // of the container's color tags.
+        frame->color.primaries = PL_COLOR_PRIM_BT_2020;
+        frame->color.transfer = PL_COLOR_TRC_PQ;
     }
 
     // If the primaries are not known, guess them based on the resolution
@@ -3388,7 +3938,8 @@ static void pass_uninit(struct pass_state *pass)
     release_frame(pass, &pass->next, &pass->acquired.next);
     release_frame(pass, &pass->prev, &pass->acquired.prev);
     release_frame(pass, &pass->image, &pass->acquired.image);
-    release_frame(pass, &pass->target, &pass->acquired.target);
+    if (!pass->borrowed_target)
+        release_frame(pass, &pass->target, &pass->acquired.target);
     pl_free_ptr(&pass->tmp);
 }
 
@@ -3481,6 +4032,50 @@ void pl_frames_infer(pl_renderer rr, struct pl_frame *image,
     *target = pass.target;
 }
 
+static bool acquire_source_frames(struct pass_state *pass)
+{
+    struct pl_frame *image = &pass->image;
+
+    if (!acquire_frame(pass, image, &pass->acquired.image))
+        return false;
+
+    // Custom output uses prepared pixels, even if acquire supplied references.
+    if (pass->custom_mixer)
+        image->prev = image->next = NULL;
+
+    const struct pl_render_params *params = pass->params;
+    const struct pl_deinterlace_params *deint = params->deinterlace_params;
+    bool needs_refs = image->field != PL_FIELD_NONE && deint &&
+                      pl_deinterlace_needs_refs(deint->algo);
+
+    if (image->prev && needs_refs) {
+        // Move into local copy so we can acquire/release it
+        pass->prev = *image->prev;
+        image->prev = &pass->prev;
+        if (!acquire_frame(pass, &pass->prev, &pass->acquired.prev))
+            return false;
+    }
+    if (image->next && needs_refs) {
+        pass->next = *image->next;
+        image->next = &pass->next;
+        if (!acquire_frame(pass, &pass->next, &pass->acquired.next))
+            return false;
+    }
+    if (image->enhancement_layer) {
+        if (frame_needs_dovi_el(image)) {
+            pass->enhancement_layer = *image->enhancement_layer;
+            image->enhancement_layer = &pass->enhancement_layer;
+            if (!acquire_frame(pass, &pass->enhancement_layer,
+                               &pass->acquired.enhancement_layer))
+                return false;
+        } else {
+            // EL was attached but won't be composed, drop it.
+            image->enhancement_layer = NULL;
+        }
+    }
+    return true;
+}
+
 static bool pass_init(struct pass_state *pass, bool acquire_image)
 {
     struct pl_frame *image = pass->src_ref < 0 ? NULL : &pass->image;
@@ -3488,46 +4083,9 @@ static bool pass_init(struct pass_state *pass, bool acquire_image)
 
     if (!acquire_frame(pass, target, &pass->acquired.target))
         goto error;
-    if (acquire_image && image) {
-        if (!acquire_frame(pass, image, &pass->acquired.image))
-            goto error;
-
-        const struct pl_render_params *params = pass->params;
-        const struct pl_deinterlace_params *deint = params->deinterlace_params;
-        bool needs_refs = image->field != PL_FIELD_NONE && deint &&
-                          pl_deinterlace_needs_refs(deint->algo);
-
-        if (image->prev && needs_refs) {
-            // Move into local copy so we can acquire/release it
-            pass->prev = *image->prev;
-            image->prev = &pass->prev;
-            if (!acquire_frame(pass, &pass->prev, &pass->acquired.prev))
-                goto error;
-        }
-        if (image->next && needs_refs) {
-            pass->next = *image->next;
-            image->next = &pass->next;
-            if (!acquire_frame(pass, &pass->next, &pass->acquired.next))
-                goto error;
-        }
-        if (image->enhancement_layer) {
-            bool acquire_el = false;
-#ifdef PL_HAVE_DOVI
-            acquire_el = image->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
-                         image->repr.dovi && image->repr.dovi->nlq_active;
-#endif
-            if (acquire_el) {
-                pass->enhancement_layer = *image->enhancement_layer;
-                image->enhancement_layer = &pass->enhancement_layer;
-                if (!acquire_frame(pass, &pass->enhancement_layer,
-                                   &pass->acquired.enhancement_layer))
-                    goto error;
-            } else {
-                // EL was attached but won't be composed, drop it.
-                image->enhancement_layer = NULL;
-            }
-        }
-    }
+    pass->acquired_target = *target;
+    if (acquire_image && image && !acquire_source_frames(pass))
+        goto error;
 
     if (!validate_structs(pass->rr, acquire_image ? image : NULL, target))
         goto error;
@@ -3543,10 +4101,31 @@ error:
     return false;
 }
 
-static void pass_begin_frame(struct pass_state *pass)
+static bool pass_begin_frame(struct pass_state *pass)
 {
     pl_renderer rr = pass->rr;
     const struct pl_render_params *params = pass->params;
+
+    struct source_peak_record *peak = pass->source_peak;
+    bool source_peak = peak && peak->status != PL_SOURCE_PEAK_UNSUPPORTED;
+    pass->color_map_state = source_peak ? &rr->source_map_state : &rr->tone_map_state;
+    if (peak && !source_peak) {
+        pl_assert(peak->after_segment);
+        if (rr->fallback_peak_owner != peak->owner ||
+            rr->fallback_peak_segment != peak->after_segment)
+        {
+            pl_reset_detected_peak(rr->tone_map_state);
+            rr->fallback_peak_owner = peak->owner;
+            rr->fallback_peak_segment = peak->after_segment;
+        }
+    }
+    if (source_peak) {
+        bool needs_peak = view_needs_peak(&pass->image.color, &pass->image.color.hdr,
+                                          &pass->target.color, params);
+        if (!sh_color_map_set_peak(rr->gpu, pass->color_map_state,
+            needs_peak ? &peak->presentation : NULL))
+            return false;
+    }
 
     pl_dispatch_callback(rr->dp, pass, info_callback);
     pl_dispatch_reset_frame(rr->dp);
@@ -3559,6 +4138,158 @@ static void pass_begin_frame(struct pass_state *pass)
     size_t size = rr->fbos[pass->info.stage].num * sizeof(bool);
     pass->fbos_used = pl_realloc(pass->tmp, pass->fbos_used, size);
     memset(pass->fbos_used, 0, size);
+    return true;
+}
+
+// Initialize only the native-source prefix, without a synthetic render target
+// or any display inference. Crop and colorspace remain source descriptions.
+static bool pass_init_source(struct pass_state *pass)
+{
+    struct pl_frame *image = &pass->image;
+    if (!acquire_source_frames(pass) || !validate_structs(pass->rr, image, NULL))
+        goto error;
+    pass->src_ref = frame_ref(image);
+    icc_fallback(pass, image, &pass->rr->icc_fallback[ICC_IMAGE]);
+    if (image->icc) {
+        image->color.primaries = image->icc->containing_primaries;
+        image->color.hdr = image->icc->csp.hdr;
+        if (image->icc->csp.transfer)
+            image->color.transfer = image->icc->csp.transfer;
+    }
+    fix_frame(image);
+    pl_color_space_infer(&image->color);
+    if (image->repr.alpha == PL_ALPHA_UNKNOWN)
+        image->repr.alpha = PL_ALPHA_INDEPENDENT;
+    pl_tex ref = image->planes[pass->src_ref].texture;
+    if (!pl_rect_w(image->crop) || !pl_rect_h(image->crop))
+        image->crop = (pl_rect2df) {0, 0, ref->params.w, ref->params.h};
+    pl_rect2df_normalize(&image->crop);
+    pass->ref_rect = image->crop;
+    pass->dst_rect = (pl_rect2d) {
+        0, 0, roundf(pl_rect_w(image->crop)), roundf(pl_rect_h(image->crop)),
+    };
+    find_fbo_format(pass);
+    pass->tmp = pl_tmp(NULL);
+    return true;
+
+error:
+    pass_uninit(pass);
+    return false;
+}
+
+static enum pl_source_peak_status source_peak_submit(
+    pl_source_peak_state state, uint64_t epoch, uint64_t id,
+    const struct pl_frame *source, const struct pl_peak_detect_params *params)
+{
+    bool enabled = !!params;
+    if (!state->initialized || state->epoch != epoch || state->enabled != enabled ||
+        (enabled && !sh_peak_params_equal(&state->params, params)))
+    {
+        source_peak_clear(state);
+        state->epoch = epoch;
+        state->enabled = enabled;
+        state->initialized = true;
+    }
+    state->params = params ? *params : (struct pl_peak_detect_params) {0};
+    struct source_peak_record *record = source_peak_find(state, id);
+    if (record)
+        return record->status;
+    if (id < state->current_id)
+        return PL_SOURCE_PEAK_ERROR; // late insertion needs an explicit epoch
+
+    int index = 0;
+    while (index < state->frames.num && state->frames.elem[index].id < id)
+        index++;
+    PL_ARRAY_INSERT_AT(state, state->frames, index,
+        (struct source_peak_record) {
+            .owner = state, .id = id, .status = PL_SOURCE_PEAK_ERROR,
+        });
+    record = &state->frames.elem[index];
+    // A newly discovered predecessor changes only not-yet-presented prefixes.
+    for (int i = index + 1; i < state->frames.num; i++) {
+        struct source_peak_record *future = &state->frames.elem[i];
+        future->before_valid = future->after_valid = future->latched = false;
+    }
+    if (!enabled) {
+        record->status = PL_SOURCE_PEAK_READY;
+        return record->status;
+    }
+
+    // Source decoding has independent error/sampler/grain state. A failed
+    // display scaler or overlay must not change the source estimator.
+    if (!state->measurement_rr)
+        state->measurement_rr = pl_renderer_create(state->log, state->gpu);
+    if (!state->measurement_rr)
+        return record->status;
+    pl_renderer measure_rr = state->measurement_rr;
+
+    struct pass_state pass = {
+        .rr = measure_rr,
+        .params = &pl_render_fast_params,
+        .image = *source,
+        .info.stage = PL_RENDER_STAGE_FRAME,
+    };
+    if (!pass_init_source(&pass))
+        return record->status;
+    if (pass.image.profile.len && !pass.image.icc) {
+        record->status = PL_SOURCE_PEAK_UNSUPPORTED;
+        goto done;
+    }
+    if (pass.image.field != PL_FIELD_NONE && frame_needs_dovi_el(&pass.image)) {
+        record->status = PL_SOURCE_PEAK_UNSUPPORTED;
+        goto done;
+    }
+    if (pass.image.color.transfer == PL_COLOR_TRC_HLG) {
+        // HLG uses the output peak when rendered to HDR. A native source
+        // measurement cannot describe that display-relative conversion.
+        record->target_relative = true;
+        record->status = PL_SOURCE_PEAK_UNSUPPORTED;
+        goto done;
+    }
+    if (!pl_color_space_is_hdr(&pass.image.color)) {
+        record->status = PL_SOURCE_PEAK_READY;
+        goto done;
+    }
+    // Native planes contain both fields. Measure the decoded samples once,
+    // without deinterlacing or acquiring neighboring pictures.
+    if (!pass_begin_frame(&pass) || !pass_read_image(&pass))
+        goto done;
+    if (measure_rr->errors & (PL_RENDER_ERR_FBO | PL_RENDER_ERR_SAMPLING |
+                              PL_RENDER_ERR_FILM_GRAIN | PL_RENDER_ERR_DEINTERLACING))
+        goto done;
+    pl_shader sh = img_sh(&pass, &pass.img);
+    struct pl_color_space color = pass.img.color;
+    struct pl_color_repr repr = pass.img.repr;
+    unpremultiply_input(sh, pass.image.color.transfer, &color, &repr);
+    if (!sh_measure_peak(sh, color, &record->measurement, params)) {
+        record->status = sh->failed ? PL_SOURCE_PEAK_ERROR : PL_SOURCE_PEAK_UNSUPPORTED;
+        goto done;
+    }
+    if (!pl_dispatch_compute(measure_rr->dp, pl_dispatch_compute_params(
+        .shader = &pass.img.sh,
+        .width = pass.img.w,
+        .height = pass.img.h)))
+        goto done;
+    record->measure = true;
+    record->status = PL_SOURCE_PEAK_PENDING;
+
+done:
+    pass_uninit(&pass);
+    return record->status;
+}
+
+enum pl_source_peak_status pl_source_peak_submit(
+    pl_renderer rr, pl_source_peak_state state, uint64_t epoch, uint64_t id,
+    const struct pl_frame *source, const struct pl_peak_detect_params *params)
+{
+    if (!rr || !state || (params && !source) || !id ||
+        state->gpu != rr->gpu || state->active)
+        return PL_SOURCE_PEAK_ERROR;
+    state->active = true;
+    enum pl_source_peak_status status = source_peak_submit(state, epoch, id,
+                                                          source, params);
+    state->active = false;
+    return status;
 }
 
 static bool draw_empty_overlays(pl_renderer rr,
@@ -3577,12 +4308,16 @@ static bool draw_empty_overlays(pl_renderer rr,
     if (!pass_init(&pass, false))
         return false;
 
-    clear_target(&pass, NULL, 0.0f, params);
-    if (!ptarget->num_overlays)
+    clear_target(&pass, NULL, NULL, params);
+    struct pl_frame *target = &pass.target;
+    acquire_overlays(&pass, target, &pass.overlays_acquired.target);
+    if (!target->num_overlays)
         goto done;
 
-    pass_begin_frame(&pass);
-    struct pl_frame *target = &pass.target;
+    if (!pass_begin_frame(&pass)) {
+        pass_uninit(&pass);
+        return false;
+    }
     pl_tex ref = target->planes[pass.dst_ref].texture;
     for (int p = 0; p < target->num_planes; p++) {
         const struct pl_plane *plane = &target->planes[p];
@@ -3614,11 +4349,34 @@ done:
     return true;
 }
 
-bool pl_render_image(pl_renderer rr, const struct pl_frame *pimage,
-                     const struct pl_frame *ptarget,
-                     const struct pl_render_params *params)
+static const struct pl_render_params *
+fix_params(struct pl_render_params *out, const struct pl_render_params *params)
 {
-    params = PL_DEF(params, &pl_render_default_params);
+    *out = *PL_DEF(params, &pl_render_default_params);
+
+    const struct pl_deband_params    *deband  = out->deband_params;
+    const struct pl_color_adjustment *adjust  = out->color_adjustment;
+    const struct pl_cone_params      *cones   = out->cone_params;
+    const struct pl_distort_params   *distort = out->distort_params;
+    if (deband && !deband->iterations && !deband->grain)
+        out->deband_params = NULL;
+    if (adjust && !memcmp(adjust, &pl_color_adjustment_neutral, sizeof(*adjust)))
+        out->color_adjustment = NULL;
+    if (cones && (!cones->cones || cones->strength == 1.0f))
+        out->cone_params = NULL;
+    if (distort && !memcmp(distort, &pl_distort_default_params, sizeof(*distort)))
+        out->distort_params = NULL;
+
+    return out;
+}
+
+static bool render_image(pl_renderer rr, const struct pl_frame *pimage,
+                          const struct pl_frame *ptarget,
+                          const struct pl_render_params *params,
+                          struct source_peak_record *source_peak)
+{
+    struct pl_render_params fixed;
+    params = fix_params(&fixed, params);
     pl_dispatch_mark_dynamic(rr->dp, params->dynamic_constants);
     if (!pimage)
         return draw_empty_overlays(rr, ptarget, params);
@@ -3629,6 +4387,7 @@ bool pl_render_image(pl_renderer rr, const struct pl_frame *pimage,
         .image = *pimage,
         .target = *ptarget,
         .info.stage = PL_RENDER_STAGE_FRAME,
+        .source_peak = source_peak,
     };
 
     if (!pass_init(&pass, true))
@@ -3640,12 +4399,13 @@ bool pl_render_image(pl_renderer rr, const struct pl_frame *pimage,
         return draw_empty_overlays(rr, ptarget, params);
     }
 
-    pass_begin_frame(&pass);
+    if (!pass_begin_frame(&pass))
+        goto error;
     if (!pass_read_image(&pass))
         goto error;
     if (!pass_scale_main(&pass))
         goto error;
-    pass_convert_colors(&pass);
+    pass_convert_colors(&pass, false);
     if (!pass_output_target(&pass))
         goto error;
 
@@ -3656,6 +4416,17 @@ error:
     PL_ERR(rr, "Failed rendering image!");
     pass_uninit(&pass);
     return false;
+}
+
+bool pl_render_image(pl_renderer rr, const struct pl_frame *image,
+                     const struct pl_frame *target,
+                     const struct pl_render_params *params)
+{
+    rr->fallback_peak_owner = NULL;
+    bool ok = render_image(rr, image, target, params, NULL);
+    if (ok)
+        rr->last_source_peak_valid = false;
+    return ok;
 }
 
 const struct pl_frame *pl_frame_mix_current(const struct pl_frame_mix *mix)
@@ -3670,17 +4441,17 @@ const struct pl_frame *pl_frame_mix_current(const struct pl_frame_mix *mix)
     return cur;
 }
 
-const struct pl_frame *pl_frame_mix_nearest(const struct pl_frame_mix *mix)
+static int frame_mix_nearest_index(const struct pl_frame_mix *mix)
 {
     if (!mix->num_frames)
-        return NULL;
+        return -1;
 
-    const struct pl_frame *best = mix->frames[0];
-    float best_dist = fabsf(mix->timestamps[0]);
+    int best = 0;
+    double best_dist = fabs(mix->timestamps[0]);
     for (int i = 1; i < mix->num_frames; i++) {
-        float dist = fabsf(mix->timestamps[i]);
+        double dist = fabs(mix->timestamps[i]);
         if (dist < best_dist) {
-            best = mix->frames[i];
+            best = i;
             best_dist = dist;
             continue;
         } else {
@@ -3689,6 +4460,12 @@ const struct pl_frame *pl_frame_mix_nearest(const struct pl_frame_mix *mix)
     }
 
     return best;
+}
+
+const struct pl_frame *pl_frame_mix_nearest(const struct pl_frame_mix *mix)
+{
+    int index = frame_mix_nearest_index(mix);
+    return index >= 0 ? mix->frames[index] : NULL;
 }
 
 struct params_info {
@@ -3748,9 +4525,23 @@ static struct params_info render_params_info(const struct pl_render_params *para
         if (hook->stages == PL_HOOK_OUTPUT)
             continue; // ignore hooks only relevant to pass_output_target
         pl_hash_merge(&info.hash, pl_var_hash(*hook));
+        for (int j = 0; j < hook->num_parameters; j++) {
+            const struct pl_hook_par *par = &hook->parameters[j];
+            bool source_bound = false;
+            for (int k = 0; k < params.num_source_parameters; k++)
+                source_bound |= params.source_parameters[k] == par;
+            pl_hash_merge(&info.hash, pl_var_hash(par->type));
+            pl_hash_merge(&info.hash, pl_var_hash(source_bound));
+            if (!source_bound) {
+                pl_hash_merge(&info.hash, pl_mem_hash(par->data,
+                                                    pl_var_type_size(par->type)));
+            }
+        }
         info.trivial = false;
     }
     params.hooks = NULL;
+    params.source_parameters = NULL;
+    params.num_source_parameters = 0;
 
     // Hash the LUT by only looking at the signature
     if (params.lut) {
@@ -3763,6 +4554,7 @@ static struct params_info render_params_info(const struct pl_render_params *para
 
     // Clear out fields only relevant to pl_render_image_mix
     CLEAR(params.frame_mixer);
+    CLEAR(params.frame_interp_params);
     CLEAR(params.preserve_mixing_cache);
     CLEAR(params.skip_caching_single_frame);
 
@@ -3781,6 +4573,8 @@ static struct params_info render_params_info(const struct pl_render_params *para
     CLEAR(params.error_diffusion);
     CLEAR(params.force_dither);
     CLEAR(params.corner_rounding);
+    CLEAR(params.edge_feather);
+    CLEAR(params.transparency);
 
     // Clear out other irrelevant fields
     CLEAR(params.dynamic_constants);
@@ -3793,48 +4587,226 @@ static struct params_info render_params_info(const struct pl_render_params *para
 
 #define MAX_MIX_FRAMES 16
 
-bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
-                         const struct pl_frame *ptarget,
-                         const struct pl_render_params *params)
+// Do not interpolate two frames that are more `MAX_INTERP_SPAN` frame durations
+// away from each other, as this likely resulted from a seek, dropped frames, or
+// a restart. Fall back to `frame_mixer` in this vsync.
+#define MAX_INTERP_SPAN 3.0
+
+// Find the pair of frames that appear before and after the current vsync. This
+// pair will be used for frame interpolation. `out_t` is a value in [0,1]
+// that represents the time t that this vsync is occurring between the two
+// frames.
+//
+// Returns false if `images` does not contain a frame occurring before and
+// after this vsync, or if that pair can't be interpolated between.
+//
+// Assumes `images->timestamps` is sorted.
+static bool find_interp_pair(const struct pl_frame_mix *images, int *out_a,
+                             int *out_b, float *out_t)
 {
-    if (!images->num_frames)
+    int a = -1;
+    for (int i = 0; i < images->num_frames; i++) {
+        if (images->timestamps[i] > 0.0)
+            break;
+        a = i;
+    }
+
+    if (a < 0 || a + 1 >= images->num_frames)
+        return false;
+
+    const double ts_a = images->timestamps[a];
+    const double ts_b = images->timestamps[a + 1];
+    const double frame_duration = ts_b - ts_a;
+    if (frame_duration <= 0.0 || frame_duration > MAX_INTERP_SPAN)
+        return false;
+
+    // A repeated frame has no motion to interpolate, so use `frame_mixer` for
+    // this vsync instead.
+    if (images->signatures[a] == images->signatures[a + 1])
+        return false;
+
+    // `pl_render_image_mix` can't combine frames with different rotations.
+    if (pl_rotation_normalize(images->frames[a]->rotation -
+                              images->frames[a + 1]->rotation))
+        return false;
+
+    *out_a = a;
+    *out_b = a + 1;
+    *out_t = PL_CLAMP(-ts_a / frame_duration, 0.0, 1.0);
+    return true;
+}
+
+// Helper to convert to the frame interpolation input type from a cached_frame.
+static struct pl_motion_estimate_frame interp_frame(const struct cached_frame *f,
+                                                    const struct pl_color_space *mix_csp)
+{
+    struct pl_motion_estimate_frame frame = {
+        .tex   = f->tex,
+        .sig   = f->signature,
+        .repr  = f->repr,
+        .color = f->color,
+        .src_scale = f->src_scale,
+    };
+
+    // Ignore differences in HDR metadata, as for frame mixing
+    frame.color.hdr = mix_csp->hdr;
+    return frame;
+}
+
+static bool source_parameters_valid(const struct pl_render_params *params)
+{
+    if (params->num_source_parameters < 0 ||
+        (params->num_source_parameters && !params->source_parameters))
+        return false;
+    for (int i = 0; i < params->num_source_parameters; i++) {
+        const struct pl_hook_par *par = params->source_parameters[i];
+        if (!par)
+            return false;
+        bool found = false;
+        for (int h = 0; h < params->num_hooks && !found; h++) {
+            const struct pl_hook *hook = params->hooks ? params->hooks[h] : NULL;
+            if (!hook || (hook->num_parameters && !hook->parameters))
+                return false;
+            for (int j = 0; j < hook->num_parameters; j++)
+                found |= par == &hook->parameters[j];
+        }
+        if (!found)
+            return false;
+    }
+    return true;
+}
+
+static bool custom_mix_field_supported(const struct pl_frame *image,
+                                       const struct pl_render_params *params)
+{
+    if (image->field == PL_FIELD_NONE)
+        return true;
+
+    const struct pl_deinterlace_params *deint = params->deinterlace_params;
+    return deint && deint->algo > PL_DEINTERLACE_WEAVE &&
+           deint->algo < PL_DEINTERLACE_ALGORITHM_COUNT &&
+           (image->field == PL_FIELD_TOP || image->field == PL_FIELD_BOTTOM) &&
+           (image->first_field == PL_FIELD_TOP || image->first_field == PL_FIELD_BOTTOM);
+}
+
+static bool custom_mix_has_errors(pl_renderer rr)
+{
+    return rr->errors & ~PL_RENDER_ERR_FRAME_INTERPOLATION;
+}
+
+static bool same_field_view(const struct pl_frame *a, const struct pl_frame *b)
+{
+    return a->field == b->field &&
+           (a->field == PL_FIELD_NONE || a->first_field == b->first_field);
+}
+
+static bool render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
+                              const struct pl_frame *ptarget,
+                              const struct pl_render_params *params,
+                              const struct pl_custom_frame_mixer *texture_mixer,
+                              const struct pl_source_peak_context *source,
+                              const struct pl_frame_shader_mixer *shader_mixer)
+{
+    bool custom = texture_mixer || shader_mixer;
+    const char *failure = "configuration";
+    if (!custom && !images->num_frames)
         return pl_render_image(rr, NULL, ptarget, params);
 
-    params = PL_DEF(params, &pl_render_default_params);
+    struct pl_render_params fixed;
+    params = fix_params(&fixed, params);
+    require(source_parameters_valid(params));
     struct params_info par_info = render_params_info(params);
     pl_dispatch_mark_dynamic(rr->dp, params->dynamic_constants);
 
     require(images->num_frames >= 1);
+    require(images->frames && images->signatures && images->timestamps);
     require(images->vsync_duration > 0.0);
     for (int i = 0; i < images->num_frames - 1; i++)
         require(images->timestamps[i] <= images->timestamps[i+1]);
 
-    const struct pl_frame *refimg = pl_frame_mix_nearest(images);
+    if (custom) {
+        require(texture_mixer ? !!texture_mixer->mix : !!shader_mixer->mix);
+        require(images->num_frames <= MAX_MIX_FRAMES);
+        require(isfinite(images->vsync_duration));
+        if ((!source && params->peak_detect_params) || params->force_low_bit_depth_fbos ||
+            (params->lut && params->lut_type == PL_LUT_CONVERSION) ||
+            ptarget->icc || ptarget->profile.data || ptarget->lut ||
+            ptarget->repr.sys == PL_COLOR_SYSTEM_XYZ || custom_mix_has_errors(rr))
+        {
+            PL_ERR(rr, "Custom frame mix failed: unsupported configuration (errors=0x%x)",
+                   rr->errors);
+            return false;
+        }
+        for (int i = 0; i < images->num_frames; i++) {
+            require(images->frames[i]);
+            require(isfinite(images->timestamps[i]));
+            if (!custom_mix_field_supported(images->frames[i], params)) {
+                PL_ERR(rr, "Custom frame mix failed: unsupported field view %d", i);
+                return false;
+            }
+            if (i)
+                require(images->timestamps[i-1] < images->timestamps[i]);
+            for (int j = 0; j < i; j++)
+                require(images->signatures[i] != images->signatures[j]);
+        }
+    }
+
+    int ref_index = frame_mix_nearest_index(images);
+    const struct pl_frame *refimg = images->frames[ref_index];
+    if (source && !source_peak_prepare(source, source->ids[ref_index]))
+        return false;
+    struct source_peak_record *refpeak = source
+        ? source_peak_find(source->state, source->ids[ref_index]) : NULL;
     struct pass_state pass = {
         .rr = rr,
         .params = params,
         .image = *refimg,
         .target = *ptarget,
         .info.stage = PL_RENDER_STAGE_BLEND,
+        .custom_mixer = custom,
+        .source_peak = refpeak,
     };
 
     if (rr->errors & PL_RENDER_ERR_FRAME_MIXING)
         goto fallback;
-    if (!pass_init(&pass, false))
+    if (!pass_init(&pass, false)) {
+        PL_ERR(rr, "Frame mix failed: target initialization");
         return false;
+    }
+    if (custom && (pass.target.icc || pass.target.profile.data || pass.target.lut ||
+                   pass.target.repr.sys == PL_COLOR_SYSTEM_XYZ))
+        goto fallback;
+    failure = "intermediate format";
     if (!pass.fbofmt[4])
         goto fallback;
+
+    if (custom) {
+        pl_fmt fmt = pl_find_fmt(rr->gpu, PL_FMT_FLOAT, 4, 32, 32,
+                                 PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+        if (!fmt)
+            goto fallback;
+        pass.fbofmt[4] = fmt;
+    }
 
     const struct pl_frame *target = &pass.target;
     int out_w = abs(pl_rect_w(pass.dst_rect)),
         out_h = abs(pl_rect_h(pass.dst_rect));
+    failure = "output dimensions";
     if (!out_w || !out_h)
         goto fallback;
 
+    // Jumped back to when frame interpolation fails late. This sets
+    // PL_RENDER_ERR_FRAME_INTERPOLATION first, so `interp` is false on restart
+    // and the frames are selected for `frame_mixer` instead.
+restart: ;
     int fidx = 0;
     struct cached_frame frames[MAX_MIX_FRAMES];
     float weights[MAX_MIX_FRAMES];
     float wsum = 0.0;
+    struct pl_rendered_frame rendered[MAX_MIX_FRAMES];
+    int reference = -1;
+    uint64_t view_hash = pl_var_hash(pass.acquired_target.crop);
+    pl_hash_merge(&view_hash, pl_var_hash(target->rotation));
 
     // Garbage collect the cache by evicting all frames from the cache that are
     // not determined to still be required
@@ -3857,8 +4829,21 @@ bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
         }
     }
 
+    int interp_a = 0, interp_b = 0;
+    float interp_t = 0.0f;
+    // Check if we are doing interpolation and find the frames we are interpolating
+    // between, and the time t between them that the current frame exists.
+    // Frame interpolation takes precedence over `frame_mixer`, which is only
+    // used as a fallback when there is no pair of frames to interpolate, or
+    // interpolation fails.
+    bool interp = !custom && params->frame_interp_params &&
+                  images->num_frames > 1 &&
+                  !(rr->errors & PL_RENDER_ERR_FRAME_INTERPOLATION) &&
+                  find_interp_pair(images, &interp_a, &interp_b, &interp_t);
+
     // Traverse the input frames and determine/prepare the ones we need
-    bool single_frame = !params->frame_mixer || images->num_frames == 1;
+    bool single_frame = (!interp && !params->frame_mixer) ||
+                        images->num_frames == 1;
 retry:
     for (int i = 0; i < images->num_frames; i++) {
         uint64_t sig = images->signatures[i];
@@ -3869,20 +4854,32 @@ retry:
 
         // Combining images with different rotations is basically unfeasible
         if (pl_rotation_normalize(img->rotation - refimg->rotation)) {
+            if (custom)
+                goto fallback;
             PL_TRACE(rr, "  -> Skipping: incompatible rotation");
             continue;
         }
 
         float weight;
-        if (single_frame) {
+        if (custom) {
+            weight = 1.0f;
+        } else if (single_frame) {
 
             // Only render the refimg, ignore others
-            if (img == refimg) {
+            if (i == ref_index) {
                 weight = 1.0;
             } else {
                 PL_TRACE(rr, "  -> Skipping: no frame mixer");
                 continue;
             }
+
+        } else if (interp) {
+
+            if (!(i == interp_a || i == interp_b)) {
+                PL_TRACE(rr, "  -> Skipping: this frame not relevant to interpolation");
+                continue;
+            }
+            weight = 1.0;
 
         // For backwards compatibility, treat !kernel as oversample
         } else if (!mixer.kernel || mixer.kernel == &pl_filter_function_oversample) {
@@ -3936,13 +4933,14 @@ retry:
         // also exclude the reference image from this optimization to ensure
         // that we always have at least one frame.
         const float cutoff = 1e-3;
-        if (fabsf(weight) <= cutoff && img != refimg) {
+        if (fabsf(weight) <= cutoff && i != ref_index) {
             PL_TRACE(rr, "   -> Skipping: weight (%f) below threshold (%f)",
                      weight, cutoff);
             continue;
         }
 
-        bool skip_cache = single_frame && (params->skip_caching_single_frame || par_info.trivial);
+        bool skip_cache = !custom && single_frame &&
+                          (params->skip_caching_single_frame || par_info.trivial);
         if (!f && skip_cache) {
             PL_TRACE(rr, "Single frame not found in cache, bypassing");
             goto fallback;
@@ -3960,24 +4958,47 @@ retry:
 
         // Check to see if we can blindly reuse this cache entry. This is the
         // case if either the params are compatible, or the user doesn't care
-        bool can_reuse = f->tex;
+        if (source && !source_peak_prepare(source, source->ids[i])) {
+            pass_uninit(&pass);
+            return false;
+        }
+        struct source_peak_record *peak = source
+            ? source_peak_find(source->state, source->ids[i]) : NULL;
+        failure = "unsupported source peak";
+        if (custom && peak && peak->status == PL_SOURCE_PEAK_UNSUPPORTED &&
+            (!peak->target_relative || !pl_color_space_is_hdr(&target->color)))
+            goto fallback;
+        bool can_reuse = f->tex && f->valid && f->custom == custom &&
+                         f->peak_owner == (source ? source->state : NULL) &&
+                         f->peak_id == (peak ? peak->presentation_id : 0);
         bool strict_reuse = skip_cache || single_frame ||
-                            !params->preserve_mixing_cache;
+                            !params->preserve_mixing_cache || custom || source;
         if (can_reuse && strict_reuse) {
             can_reuse = f->tex->params.w == out_w &&
                         f->tex->params.h == out_h &&
                         pl_rect2d_eq(f->crop, img->crop) &&
                         f->params_hash == par_info.hash &&
-                        pl_color_space_equal(&f->color, &target->color) &&
+                        pl_color_space_equal(custom ? &f->view_color : &f->color,
+                                             &target->color) &&
                         pl_icc_profile_equal(&f->profile, &target->profile);
+            if (custom)
+                can_reuse &= f->content_id && f->view_hash == view_hash;
+        } else if (can_reuse && interp) {
+            // Motion estimation and frame interpolation need both frames at
+            // the same size, if frames have resized we need to re-render.
+            can_reuse = f->tex->params.w == out_w &&
+                        f->tex->params.h == out_h;
         }
 
+        failure = "source preparation";
         if (!can_reuse && skip_cache) {
             PL_TRACE(rr, "Single frame cache entry invalid, bypassing");
             goto fallback;
         }
 
         if (!can_reuse) {
+            f->valid = false;
+            f->content_id = 0;
             // If we can't reuse the entry, we need to re-render this frame
             PL_TRACE(rr, "  -> Cached texture missing or invalid.. (re)creating");
             if (!f->tex) {
@@ -4006,30 +5027,75 @@ retry:
                 .rr = rr,
                 .params = pass.params,
                 .image = *img,
-                .target = *ptarget,
+                .target = pass.acquired_target,
                 .info.stage = PL_RENDER_STAGE_FRAME,
                 .acquired = pass.acquired,
+                .borrowed_target = true,
+                .source_peak = peak,
             };
+            if (custom)
+                inter_pass.target.color = pass.target.color;
 
             // Render a single frame up to `pass_output_target`
             memcpy(inter_pass.fbofmt, pass.fbofmt, sizeof(pass.fbofmt));
+            failure = "source acquire";
             if (!pass_init(&inter_pass, true))
                 goto fail;
 
-            pass_begin_frame(&inter_pass);
+            // A prepared field must still represent the queued time and parity.
+            failure = "source field/rotation";
+            if (custom && (!same_field_view(img, &inter_pass.image) ||
+                (img->field != PL_FIELD_NONE && !inter_pass.fbofmt[4]) ||
+                pl_rotation_normalize(inter_pass.image.rotation - refimg->rotation)))
+            {
+                ok = false;
+                goto inter_pass_error;
+            }
+
+            if (custom && frame_needs_dovi_el(&inter_pass.image)) {
+                const struct pl_frame *el = inter_pass.image.enhancement_layer;
+                if (!el || inter_pass.image.field != PL_FIELD_NONE ||
+                    el->field != PL_FIELD_NONE)
+                {
+                    PL_ERR(rr, "Custom frame mixing requires a complete Dolby Vision frame.");
+                    ok = false;
+                    goto inter_pass_error;
+                }
+            }
+
+            failure = "source frame begin";
+            if (!(ok = pass_begin_frame(&inter_pass)))
+                goto inter_pass_error;
+            failure = "source read";
             if (!(ok = pass_read_image(&inter_pass)))
                 goto inter_pass_error;
+            failure = "target-relative source";
+            if (custom && peak && peak->target_relative &&
+                (inter_pass.image.color.transfer != PL_COLOR_TRC_HLG ||
+                 view_needs_peak(&inter_pass.image.color, &inter_pass.img.color.hdr,
+                                  &inter_pass.target.color, inter_pass.params)))
+            {
+                pass_uninit(&inter_pass);
+                goto fallback;
+            }
+            failure = "source scale";
             if (!(ok = pass_scale_main(&inter_pass)))
                 goto inter_pass_error;
-            pass_convert_colors(&inter_pass);
+            failure = "source colors";
+            pass_convert_colors(&inter_pass, custom);
 
             pl_assert(inter_pass.img.sh); // guaranteed by `pass_convert_colors`
+            if (custom) {
+                pl_shader_set_alpha(inter_pass.img.sh, &inter_pass.img.repr,
+                                    PL_ALPHA_INDEPENDENT);
+            }
             pl_shader_set_alpha(inter_pass.img.sh, &inter_pass.img.repr,
                                 PL_ALPHA_PREMULTIPLIED); // for frame mixing
 
             pl_assert(inter_pass.img.w == out_w &&
                       inter_pass.img.h == out_h);
 
+            failure = "source dispatch";
             ok = pl_dispatch_finish(rr->dp, pl_dispatch_params(
                 .shader = &inter_pass.img.sh,
                 .target = f->tex,
@@ -4053,23 +5119,48 @@ retry:
                 PL_SWAP(shift.mat.m[1][0], shift.mat.m[1][1]);
             }
 
-            draw_overlays(&inter_pass, f->tex, inter_pass.img.comps, NULL,
-                          inter_pass.image.overlays,
-                          inter_pass.image.num_overlays,
-                          inter_pass.img.color,
-                          inter_pass.img.repr,
-                          &shift);
+            if (!custom) {
+                acquire_overlays(&inter_pass, &inter_pass.image,
+                                 &inter_pass.overlays_acquired.image);
+                draw_overlays(&inter_pass, f->tex, inter_pass.img.comps, NULL,
+                              inter_pass.image.overlays,
+                              inter_pass.image.num_overlays,
+                              inter_pass.img.color,
+                              inter_pass.img.repr,
+                              &shift);
+            }
+
+            failure = "source renderer error";
+            if (custom && custom_mix_has_errors(rr)) {
+                ok = false;
+                goto inter_pass_error;
+            }
+
+            float src_w = fabsf(pl_rect_w(inter_pass.ref_rect)),
+                  src_h = fabsf(pl_rect_h(inter_pass.ref_rect));
+            if (inter_pass.rotation % PL_ROTATION_180 == PL_ROTATION_90)
+                PL_SWAP(src_w, src_h);
 
             f->params_hash = par_info.hash;
             f->crop = img->crop;
+            f->src_scale = fminf(out_w / src_w, out_h / src_h);
             f->color = inter_pass.img.color;
             f->repr = inter_pass.img.repr;
             f->comps = inter_pass.img.comps;
             f->profile = target->profile;
+            f->custom = custom;
+            f->view_hash = view_hash;
+            f->view_color = target->color;
+            f->valid = true;
+            f->peak_owner = source ? source->state : NULL;
+            f->peak_id = peak ? peak->presentation_id : 0;
+            if (custom) {
+                pl_assert(rr->rendered_id < UINT64_MAX);
+                f->content_id = ++rr->rendered_id;
+            }
             // fall through
 
 inter_pass_error:
-            inter_pass.acquired.target = false; // don't release target
             pass_uninit(&inter_pass);
             if (!ok)
                 goto fail;
@@ -4077,6 +5168,15 @@ inter_pass_error:
 
         pl_assert(fidx < MAX_MIX_FRAMES);
         frames[fidx] = *f;
+        if (custom) {
+            rendered[fidx] = (struct pl_rendered_frame) {
+                .texture = f->tex,
+                .signature = f->content_id,
+                .timestamp = images->timestamps[i],
+            };
+            if (i == ref_index)
+                reference = fidx;
+        }
         weights[fidx] = weight;
         wsum += weight;
         fidx++;
@@ -4087,7 +5187,8 @@ inter_pass_error:
         if (rr->frames.elem[i].evict) {
             PL_TRACE(rr, "Evicting frame with signature %llx from cache",
                      (unsigned long long) rr->frames.elem[i].signature);
-            PL_ARRAY_APPEND(rr, rr->frame_fbos, rr->frames.elem[i].tex);
+            if (rr->frames.elem[i].tex)
+                PL_ARRAY_APPEND(rr, rr->frame_fbos, rr->frames.elem[i].tex);
             PL_ARRAY_REMOVE_AT(rr->frames, i);
             continue;
         } else {
@@ -4099,15 +5200,162 @@ inter_pass_error:
     if (!fidx) {
         pl_assert(!single_frame);
         single_frame = true;
+        interp = false;
         goto retry;
     }
 
     // Sample and mix the output color
-    pass_begin_frame(&pass);
+    if (!custom && !pass_begin_frame(&pass))
+        goto fallback;
     pass.info.count = fidx;
     pl_assert(fidx > 0);
 
+    if (custom) {
+        pl_assert(fidx == images->num_frames && reference >= 0);
+        struct pl_color_space color = target->color;
+        color.transfer = PL_COLOR_TRC_LINEAR_HDR;
+        struct pl_rendered_mix views = {
+            .frames = rendered,
+            .num_frames = fidx,
+            .reference = reference,
+            .color = color,
+        };
+        pl_tex mixed = NULL;
+        failure = "texture callback/output";
+        if (texture_mixer) {
+            mixed = texture_mixer->mix(texture_mixer->priv, &views);
+            if (!mixed || !mixed->params.sampleable || mixed->params.w != out_w ||
+                mixed->params.h != out_h || mixed->params.d ||
+                mixed->params.format->type != PL_FMT_FLOAT ||
+                mixed->params.format->num_components != 4)
+                goto fallback;
+            for (int c = 0; c < 4; c++) {
+                if (mixed->params.format->component_depth[c] != 32)
+                    goto fallback;
+            }
+        }
+
+        // A source may supply overlays in acquire, and release may invalidate
+        // them. Acquire the reference again only after all source preparation,
+        // preserving the single mapped source contract through final output.
+        struct pass_state output = {
+            .rr = rr,
+            .params = params,
+            .image = *refimg,
+            .target = pass.acquired_target,
+            .info.stage = PL_RENDER_STAGE_BLEND,
+            .info.count = fidx,
+            .custom_mixer = true,
+            .borrowed_target = true,
+            .acquired.target = pass.acquired.target,
+            .source_peak = refpeak,
+        };
+        output.target.color = pass.target.color;
+        memcpy(output.fbofmt, pass.fbofmt, sizeof(pass.fbofmt));
+        failure = "output reference acquire";
+        if (!pass_init(&output, true))
+            goto fallback;
+        failure = "output reference field/geometry";
+        if (!same_field_view(refimg, &output.image) ||
+            output.rotation != pass.rotation ||
+            !pl_rect2d_eq(output.dst_rect, pass.dst_rect))
+        {
+            pass_uninit(&output);
+            goto fallback;
+        }
+        failure = "output frame begin";
+        if (!pass_begin_frame(&output)) {
+            pass_uninit(&output);
+            goto fallback;
+        }
+        pl_shader sh = pl_dispatch_begin(rr->dp);
+        failure = "shader callback/output";
+        if (shader_mixer) {
+            int shader_w, shader_h;
+            if (!shader_mixer->mix(shader_mixer->priv, &views, sh) ||
+                sh->input != PL_SHADER_SIG_NONE || sh->output != PL_SHADER_SIG_COLOR ||
+                (pl_shader_output_size(sh, &shader_w, &shader_h) &&
+                 (shader_w != out_w || shader_h != out_h))) {
+                pl_dispatch_abort(rr->dp, &sh);
+                pass_uninit(&output);
+                goto fallback;
+            }
+        } else {
+            pl_shader_sample_direct(sh, pl_sample_src( .tex = mixed ));
+        }
+        output.img = (struct img) {
+            .sh = sh,
+            .w = out_w,
+            .h = out_h,
+            .comps = 4,
+            .color = target->color,
+            .rect = {0, 0, out_w, out_h},
+            .repr = {
+                .sys = PL_COLOR_SYSTEM_RGB,
+                .levels = PL_COLOR_LEVELS_FULL,
+                .alpha = PL_ALPHA_PREMULTIPLIED,
+            },
+        };
+        pl_shader_set_alpha(sh, &output.img.repr, PL_ALPHA_INDEPENDENT);
+        pl_shader_delinearize(sh, &target->color);
+        pl_shader_set_alpha(sh, &output.img.repr, PL_ALPHA_PREMULTIPLIED);
+        bool ok = pass_output_target(&output) && !custom_mix_has_errors(rr);
+        // The outer pass releases the target, including its late overlays.
+        if (output.overlays_acquired.target) {
+            pass.target.overlays = output.target.overlays;
+            pass.target.num_overlays = output.target.num_overlays;
+        }
+        if (!ok)
+            PL_ERR(rr, "Custom frame mix failed: final output (errors=0x%x)", rr->errors);
+        pass_uninit(&output);
+        pass_uninit(&pass);
+        return ok;
+    }
+
+    // With a single frame there is nothing to mix, so we can skip the
+    // linearize/delinearize roundtrip.
+    bool mixing = fidx > 1;
+    bool linear_xyz = target_encodes_linear_xyz(target);
+    struct pl_color_space mix_csp = target->color;
+    if (mixing || linear_xyz)
+        mix_csp.transfer = PL_COLOR_TRC_LINEAR;
+    int comps = 0;
+
     pl_shader sh = pl_dispatch_begin(rr->dp);
+    if (interp) {
+        pl_assert(fidx == 2);
+        struct pass_state motion_pass = {
+            .rr = rr,
+            .params = pass.params,
+            .info.stage = PL_RENDER_STAGE_MOTION,
+        };
+
+        // Attribute the passes dispatched by motion estimation to their own
+        // stage
+        pl_dispatch_callback(rr->dp, &motion_pass, info_callback);
+        bool ok = pl_shader_frame_interp(sh, pl_frame_interp_input(
+            .gpu       = rr->gpu,
+            .dispatch  = rr->dp,
+            .a         = interp_frame(&frames[0], &mix_csp),
+            .b         = interp_frame(&frames[1], &mix_csp),
+            .t         = interp_t,
+            .out_color = mix_csp,
+            .state     = &rr->motion_state,
+        ), params->frame_interp_params);
+        pl_dispatch_callback(rr->dp, &pass, info_callback);
+
+        if (!ok) {
+            PL_ERR(rr, "Could not interpolate frame.. disabling frame "
+                   "interpolation!");
+            rr->errors |= PL_RENDER_ERR_FRAME_INTERPOLATION;
+            pl_dispatch_abort(rr->dp, &sh);
+            goto restart;
+        }
+
+        comps = PL_MAX(frames[0].comps, frames[1].comps);
+        goto mixed;
+    }
+
     sh_describef(sh, "frame mixing (%d frame%s)", fidx, fidx > 1 ? "s" : "");
     sh->output = PL_SHADER_SIG_COLOR;
     sh->output_w = out_w;
@@ -4117,16 +5365,9 @@ inter_pass_error:
          "// pl_render_image_mix        \n"
          "{                             \n");
 
-    // With a single frame there is nothing to mix, so we can skip the
-    // linearize/delinearize roundtrip.
-    bool mixing = fidx > 1;
-    struct pl_color_space mix_csp = target->color;
-    if (mixing) {
-        mix_csp.transfer = PL_COLOR_TRC_LINEAR;
+    if (mixing)
         GLSL("vec4 mix_color = vec4(0.0); \n");
-    }
 
-    int comps = 0;
     for (int i = 0; i < fidx; i++) {
         const struct pl_tex_params *tpars = &frames[i].tex->params;
 
@@ -4168,13 +5409,14 @@ inter_pass_error:
         GLSL("color = mix_color; \n");
     GLSL("} \n");
 
+mixed:
     // Dispatch this to the destination
     pass.img = (struct img) {
         .sh = sh,
         .w = out_w,
         .h = out_h,
         .comps = comps,
-        .color = target->color,
+        .color = linear_xyz ? mix_csp : target->color,
         .rect = { 0, 0, out_w, out_h },
         .repr = {
             .sys = PL_COLOR_SYSTEM_RGB,
@@ -4196,16 +5438,182 @@ inter_pass_error:
     return true;
 
 fail:
+    if (custom) {
+        PL_ERR(rr, "Could not prepare image for custom frame mixing!");
+        goto fallback;
+    }
     PL_ERR(rr, "Could not render image for frame mixing.. disabling!");
     rr->errors |= PL_RENDER_ERR_FRAME_MIXING;
     // fall through
 
 fallback:
     pass_uninit(&pass);
-    return pl_render_image(rr, refimg, ptarget, params);
+    if (custom) {
+        PL_ERR(rr, "Custom frame mix failed: %s (errors=0x%x)", failure, rr->errors);
+        return false;
+    }
+    return render_image(rr, refimg, ptarget, params, refpeak);
 
 error: // for parameter validation failures
     return false;
+}
+
+bool pl_render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
+                         const struct pl_frame *target,
+                         const struct pl_render_params *params)
+{
+    rr->fallback_peak_owner = NULL;
+    bool ok = render_image_mix(rr, images, target, params, NULL, NULL, NULL);
+    if (ok)
+        rr->last_source_peak_valid = false;
+    return ok;
+}
+
+bool pl_render_image_mix_custom(pl_renderer rr, const struct pl_frame_mix *images,
+                                const struct pl_frame *target,
+                                const struct pl_render_params *params,
+                                const struct pl_custom_frame_mixer *mixer)
+{
+    if (!mixer)
+        return false;
+    rr->fallback_peak_owner = NULL;
+    bool ok = render_image_mix(rr, images, target, params, mixer, NULL, NULL);
+    if (ok)
+        rr->last_source_peak_valid = false;
+    return ok;
+}
+
+static bool source_field_pair(const struct pl_frame *first, const struct pl_frame *second)
+{
+    return first && second &&
+           (first->field == PL_FIELD_TOP || first->field == PL_FIELD_BOTTOM) &&
+           first->field == first->first_field &&
+           second->first_field == first->field &&
+           second->field == pl_field_other(first->field);
+}
+
+static bool source_render_begin(pl_renderer rr, const struct pl_render_params *params,
+                                const struct pl_source_peak_context *source,
+                                int num_frames, const struct pl_frame * const *field_views)
+{
+    if (!rr || !source || !source->state || source->state->active ||
+        source->state->gpu != rr->gpu || !source->ids || num_frames < 1)
+    {
+        if (rr)
+            PL_ERR(rr, "Source render failed: invalid context/state (frames=%d)", num_frames);
+        return false;
+    }
+    for (int i = 0; i < num_frames; i++) {
+        if (!source->ids[i] || (i && source->ids[i-1] > source->ids[i]) ||
+            !source_peak_find(source->state, source->ids[i]))
+            return source_render_error(source, "missing/unordered view", source->ids[i]);
+        if (i && source->ids[i-1] == source->ids[i] &&
+            (!field_views || !source_field_pair(field_views[i-1], field_views[i])))
+            return source_render_error(source, "duplicate non-field view", source->ids[i]);
+    }
+    if (!source_peak_find(source->state, source->current_id) ||
+        source->retire_before_id > source->current_id ||
+        source->retire_before_id > source->ids[0])
+        return source_render_error(source, "current/retirement boundary", source->current_id);
+    const struct pl_render_params *effective = PL_DEF(params, &pl_render_default_params);
+    pl_source_peak_state state = source->state;
+    if (state->enabled != !!effective->peak_detect_params ||
+        (state->enabled && (!sh_peak_params_equal(&state->params,
+                                                effective->peak_detect_params) ||
+         state->params.allow_delayed != effective->peak_detect_params->allow_delayed)))
+    {
+        PL_ERR(rr, "Source peak parameters differ (enabled=%d/%d delayed=%d/%d)",
+               state->enabled, !!effective->peak_detect_params,
+               state->params.allow_delayed,
+               effective->peak_detect_params ? effective->peak_detect_params->allow_delayed : 0);
+        return source_render_error(source, "peak parameter mismatch", source->current_id);
+    }
+
+    state->active = true;
+    if (!source_peak_prepare(source, source->current_id)) {
+        state->active = false;
+        return false;
+    }
+    return true;
+}
+
+static bool source_render_finish(pl_renderer rr,
+                                 const struct pl_source_peak_context *source, bool ok)
+{
+    if (ok) {
+        struct source_peak_record *current = source_peak_find(source->state,
+                                                              source->current_id);
+        rr->last_source_peak = current->presentation;
+        rr->last_source_peak_valid = true;
+        source_peak_commit(source);
+    }
+    source->state->active = false;
+    return ok;
+}
+
+static bool source_render_empty(pl_renderer rr, const struct pl_frame *target,
+                                const struct pl_render_params *params,
+                                const struct pl_source_peak_context *source)
+{
+    if (!rr || !source || !source->state || source->state->active ||
+        source->state->gpu != rr->gpu)
+        return false;
+    source->state->active = true;
+    bool ok = render_image(rr, NULL, target, params, NULL);
+    if (ok) {
+        rr->last_source_peak = (struct sh_peak_result) {0};
+        rr->last_source_peak_valid = true;
+    }
+    source->state->active = false;
+    return ok;
+}
+
+bool pl_render_image_source(pl_renderer rr, const struct pl_frame *image,
+                            const struct pl_frame *target,
+                            const struct pl_render_params *params,
+                            const struct pl_source_peak_context *source)
+{
+    if (!image)
+        return source_render_empty(rr, target, params, source);
+    if (!source_render_begin(rr, params, source, 1, NULL))
+        return false;
+    bool ok = source_peak_prepare(source, source->ids[0]);
+    if (ok) {
+        struct source_peak_record *view = source_peak_find(source->state, source->ids[0]);
+        ok = render_image(rr, image, target, params, view);
+    }
+    return source_render_finish(rr, source, ok);
+}
+
+bool pl_render_image_mix_source(pl_renderer rr, const struct pl_frame_mix *images,
+                                const struct pl_frame *target,
+                                const struct pl_render_params *params,
+                                const struct pl_source_peak_context *source,
+                                const struct pl_custom_frame_mixer *mixer)
+{
+    if (!images || images->num_frames < 0 || (mixer && !mixer->mix))
+        return false;
+    if (!images->num_frames)
+        return source_render_empty(rr, target, params, source);
+    if (!source_render_begin(rr, params, source, images->num_frames, images->frames))
+        return false;
+    bool ok = render_image_mix(rr, images, target, params, mixer, source, NULL);
+    return source_render_finish(rr, source, ok);
+}
+
+bool pl_render_image_mix_source_shader(pl_renderer rr,
+                                       const struct pl_frame_mix *images,
+                                       const struct pl_frame *target,
+                                       const struct pl_render_params *params,
+                                       const struct pl_source_peak_context *source,
+                                       const struct pl_frame_shader_mixer *mixer)
+{
+    if (!images || images->num_frames < 1 || !mixer || !mixer->mix)
+        return false;
+    if (!source_render_begin(rr, params, source, images->num_frames, images->frames))
+        return false;
+    bool ok = render_image_mix(rr, images, target, params, NULL, source, mixer);
+    return source_render_finish(rr, source, ok);
 }
 
 void pl_frames_infer_mix(pl_renderer rr, const struct pl_frame_mix *mix,
@@ -4276,7 +5684,15 @@ void pl_frame_from_swapchain(struct pl_frame *out_frame,
         .crop = { 0, 0, fbo->params.w, fbo->params.h },
         .repr = frame->color_repr,
         .color = frame->color_space,
+        .rotation = frame->rotation,
     };
+}
+
+void pl_frame_size(const struct pl_frame *frame, int *w, int *h)
+{
+    pl_tex ref = frame->planes[frame_ref(frame)].texture;
+    *w = ref->params.w;
+    *h = ref->params.h;
 }
 
 bool pl_frame_is_cropped(const struct pl_frame *frame)
@@ -4286,29 +5702,50 @@ bool pl_frame_is_cropped(const struct pl_frame *frame)
         x1 = roundf(PL_MAX(frame->crop.x0, frame->crop.x1)),
         y1 = roundf(PL_MAX(frame->crop.y0, frame->crop.y1));
 
-    pl_tex ref = frame->planes[frame_ref(frame)].texture;
-    pl_assert(ref);
+    int ref_w, ref_h;
+    pl_frame_size(frame, &ref_w, &ref_h);
 
     if (!x0 && !x1)
-        x1 = ref->params.w;
+        x1 = ref_w;
     if (!y0 && !y1)
-        y1 = ref->params.h;
+        y1 = ref_h;
 
-    return x0 > 0 || y0 > 0 || x1 < ref->params.w || y1 < ref->params.h;
+    return x0 > 0 || y0 > 0 || x1 < ref_w || y1 < ref_h;
+}
+
+// Encodes an sRGB color into the frame's native color representation
+static void encode_srgb_color(float out_color[3], const float in_color[3],
+                              const struct pl_frame *frame)
+{
+    struct pl_color_repr repr = frame->repr;
+    struct pl_color_space color = frame->color;
+    if (repr.sys == PL_COLOR_SYSTEM_XYZ)
+        infer_xyz_color(&color);
+
+    pl_transform3x3 tr = pl_color_repr_decode_ex(&repr, pl_color_repr_decode_params(
+        .primaries = color.primaries,
+    ));
+    pl_transform3x3_invert(&tr);
+
+    if (frame->repr.sys == PL_COLOR_SYSTEM_XYZ) {
+        // XYZ is encoded in linear light
+        struct pl_color_space linear = color;
+        linear.transfer = PL_COLOR_TRC_LINEAR;
+        translate_srgb_color(out_color, in_color, &linear);
+        pl_transform3x3_apply(&tr, out_color);
+        pl_color_delinearize(&color, out_color);
+    } else {
+        translate_srgb_color(out_color, in_color, &color);
+        pl_transform3x3_apply(&tr, out_color);
+    }
 }
 
 void pl_frame_clear_tiles(pl_gpu gpu, const struct pl_frame *frame,
                           const float tile_colors[2][3], int tile_size)
 {
-    struct pl_color_repr repr = frame->repr;
-    pl_transform3x3 tr = pl_color_repr_decode(&repr, NULL);
-    pl_transform3x3_invert(&tr);
-
     float encoded[2][3];
-    for (int i = 0; i < PL_ARRAY_SIZE(encoded); i++) {
-        translate_srgb_color(encoded[i], tile_colors[i], &frame->color);
-        pl_transform3x3_apply(&tr, encoded[i]);
-    }
+    for (int i = 0; i < PL_ARRAY_SIZE(encoded); i++)
+        encode_srgb_color(encoded[i], tile_colors[i], frame);
 
     pl_tex ref = frame->planes[frame_ref(frame)].texture;
 
@@ -4353,13 +5790,8 @@ void pl_frame_clear_tiles(pl_gpu gpu, const struct pl_frame *frame,
 void pl_frame_clear_rgba(pl_gpu gpu, const struct pl_frame *frame,
                          const float rgba[4])
 {
-    struct pl_color_repr repr = frame->repr;
-    pl_transform3x3 tr = pl_color_repr_decode(&repr, NULL);
-    pl_transform3x3_invert(&tr);
-
     float encoded[3];
-    translate_srgb_color(encoded, rgba, &frame->color);
-    pl_transform3x3_apply(&tr, encoded);
+    encode_srgb_color(encoded, rgba, frame);
 
     float mult = frame->repr.alpha == PL_ALPHA_PREMULTIPLIED ? rgba[3] : 1.0;
     for (int p = 0; p < frame->num_planes; p++) {
@@ -4371,7 +5803,22 @@ void pl_frame_clear_rgba(pl_gpu gpu, const struct pl_frame *frame,
                 clear[c] = mult * encoded[plane->component_mapping[c]];
         }
 
-        pl_tex_clear(gpu, plane->texture, clear);
+        if (plane->texture->params.blit_dst) {
+            pl_tex_clear(gpu, plane->texture, clear);
+            continue;
+        }
+
+        pl_dispatch dp = pl_gpu_dispatch(gpu);
+        pl_shader sh = pl_dispatch_begin(dp);
+        sh->output = PL_SHADER_SIG_COLOR;
+#pragma GLSL /* pl_frame_clear_rgba */                                  \
+        vec4 color = vec4(${float: clear[0]}, ${float: clear[1]},       \
+                          ${float: clear[2]}, ${float: clear[3]});
+
+        pl_dispatch_finish(dp, pl_dispatch_params(
+            .shader = &sh,
+            .target = plane->texture,
+        ));
     }
 }
 
@@ -4387,6 +5834,9 @@ struct pl_render_errors pl_renderer_get_errors(pl_renderer rr)
 void pl_renderer_reset_errors(pl_renderer rr,
                               const struct pl_render_errors *errors)
 {
+    if (!rr)
+        return;
+
     if (!errors) {
         // Reset everything
         rr->errors = PL_RENDER_ERR_NONE;

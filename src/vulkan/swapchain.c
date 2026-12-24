@@ -21,10 +21,18 @@
 #include "utils.h"
 #include "gpu.h"
 #include "swapchain.h"
+#include "swapchain_geometry.h"
+#include "swapchain_present.h"
+
+#if defined(__linux__)
+#include <time.h>
+#endif
 #include "pl_thread.h"
 
 struct vk_swapchain {
     VkSwapchainKHR swapchain;
+    struct vk_present_history present;
+    pl_rotation rotation;
     // state of the images:
     PL_ARRAY(VkImage) vkimages;     // VkImages waiting to be wrapped
     PL_ARRAY(pl_tex) images;        // pl_tex wrappers for the VkImages
@@ -54,13 +62,51 @@ struct priv {
     pl_rc_t frames_in_flight;       // number of frames currently queued
     bool suboptimal;                // true once VK_SUBOPTIMAL_KHR is returned
     bool needs_recreate;            // swapchain needs to be recreated
+    bool hidden;                    // surface had no extent on the last update
     bool has_swapchain_maintenance1;
+    uint64_t generation;
     struct pl_color_repr color_repr;
     struct pl_color_space color_space;
     struct pl_hdr_metadata hdr_metadata;
 };
 
 static const struct pl_sw_fns vulkan_swapchain;
+
+static uint64_t present_time(pl_swapchain sw)
+{
+#if defined(__linux__)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (uint64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+    PL_ERR(sw, "Failed reading presentation CLOCK_MONOTONIC");
+#endif
+    return 0;
+}
+
+bool pl_vulkan_get_presentation_feedback(pl_swapchain sw,
+                                struct pl_vulkan_presentation_feedback *out)
+{
+    struct priv *p = PL_PRIV(sw);
+    *out = (struct pl_vulkan_presentation_feedback) {0};
+    if (p->impl.submit_frame != vulkan_swapchain.submit_frame)
+        return false;
+
+    pl_mutex_lock(&p->lock);
+    struct vk_swapchain *current = p->current;
+    bool ok = false;
+    if (!current || !p->vk->GetPastPresentationTimingGOOGLE || !present_time(sw))
+        goto done;
+
+    VkResult res;
+    ok = vk_present_poll(&current->present, p->vk->dev, current->swapchain,
+                        p->vk->GetPastPresentationTimingGOOGLE, out, &res);
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE &&
+        res != VK_ERROR_OUT_OF_DATE_KHR)
+        PL_ERR(sw, "Failed querying presentation timing: %s", vk_res_str(res));
+done:
+    pl_mutex_unlock(&p->lock);
+    return ok;
+}
 
 
 static bool map_color_space(VkColorSpaceKHR space, struct pl_color_space *out)
@@ -208,11 +254,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
             int score = 0;
             switch (plfmt->component_depth[0]) {
                 case 8:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 10;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         continue; // avoid 8-bit linear formats
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 10;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 10;
                     else if (disable10)
@@ -221,11 +267,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                         score += 20;
                     break;
                 case 10:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 30;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         continue; // avoid 10-bit linear formats
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 30;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 20;
                     else if (disable10)
@@ -234,11 +280,11 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                         score += 30;
                     break;
                 case 16:
-                    if (pl_color_transfer_is_hdr(space.transfer))
-                        score += 20;
-                    else if (space.transfer == PL_COLOR_TRC_LINEAR ||
-                             space.transfer == PL_COLOR_TRC_SCRGB)
+                    if (space.transfer == PL_COLOR_TRC_LINEAR ||
+                        space.transfer == PL_COLOR_TRC_SCRGB)
                         score += 30;
+                    else if (pl_color_transfer_is_hdr(space.transfer))
+                        score += 20;
                     else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                         score += 30;
                     else if (disable10)
@@ -281,8 +327,10 @@ static bool pick_surf_format(pl_swapchain sw, const struct pl_color_space *hint)
                 score += 2000;
             if (pl_color_transfer_is_hdr(space.transfer) == prefer_hdr)
                 score += 10000;
+            // For HDR hint prefer matching transfer functions, for SDR hint
+            // prioritize primaries.
             if (space.transfer == hint->transfer)
-                score += 20000;
+                score += prefer_hdr ? 20000 : 500;
             else if (space.transfer == PL_COLOR_TRC_UNKNOWN)
                 continue; // allow unknown (PASS_THROUGH_EXT) only if requested
 
@@ -541,9 +589,12 @@ static int vk_sw_latency(pl_swapchain sw)
 }
 
 static bool update_swapchain_info(struct priv *p, VkSwapchainCreateInfoKHR *info,
-                                  int w, int h)
+                                  int w, int h,
+                                  struct vk_swapchain_geometry *geometry,
+                                  enum pl_alpha_mode *alpha)
 {
     struct vk_ctx *vk = p->vk;
+    p->hidden = false;
 
     // Query the supported capabilities and update this struct as needed
     VkSurfaceCapabilitiesKHR caps = {0};
@@ -581,6 +632,7 @@ caps_ready:
     // Check for hidden/invisible window
     if (!caps.currentExtent.width || !caps.currentExtent.height) {
         PL_DEBUG(vk, "maxImageExtent reported as 0x0, hidden window? skipping");
+        p->hidden = true;
         return false;
     }
 
@@ -594,10 +646,11 @@ caps_ready:
         {VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,         PL_ALPHA_UNKNOWN},
     };
 
+    info->compositeAlpha = 0;
     for (int i = 0; i < PL_ARRAY_SIZE(alphaModes); i++) {
         if (caps.supportedCompositeAlpha & alphaModes[i].vk_mode) {
             info->compositeAlpha = alphaModes[i].vk_mode;
-            p->color_repr.alpha = alphaModes[i].pl_mode;
+            *alpha = alphaModes[i].pl_mode;
             PL_DEBUG(vk, "Requested alpha compositing mode: %s",
                      vk_alpha_mode(info->compositeAlpha));
             break;
@@ -610,28 +663,22 @@ caps_ready:
         goto error;
     }
 
-    // Note: We could probably also allow picking a surface transform that
-    // flips the framebuffer and set `pl_swapchain_frame.flipped`, but this
-    // doesn't appear to be necessary for any vulkan implementations.
-    static const VkSurfaceTransformFlagsKHR rotModes[] = {
-        VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
-        VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR,
-    };
-
-    for (int i = 0; i < PL_ARRAY_SIZE(rotModes); i++) {
-        if (caps.supportedTransforms & rotModes[i]) {
-            info->preTransform = rotModes[i];
-            PL_DEBUG(vk, "Requested surface transform: %s",
-                     vk_surface_transform(info->preTransform));
-            break;
-        }
-    }
-
-    if (!info->preTransform) {
-        PL_ERR(vk, "Failed picking surface transform mode (caps: 0x%x)",
-               caps.supportedTransforms);
+    // The prototype retains the last successful storage geometry, even if a
+    // later creation fails and there is no active swapchain. Convert it back
+    // to logical coordinates before using it as the unknown-size fallback.
+    VkExtent2D previous = info->imageExtent;
+    if (p->params.pre_rotate &&
+        (info->preTransform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+         info->preTransform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR))
+        PL_SWAP(previous.width, previous.height);
+    if (!vk_swapchain_geometry(&caps, p->params.pre_rotate, w, h,
+                               previous.width, previous.height, geometry)) {
+        PL_ERR(vk, "Failed resolving swapchain size or surface transform (0x%x)",
+               caps.currentTransform);
         goto error;
     }
+    info->preTransform = geometry->transform;
+    info->imageExtent = geometry->extent;
 
     // Image count as required
     PL_DEBUG(vk, "Requested image count: %d (min %d max %d)",
@@ -647,32 +694,13 @@ caps_ready:
              caps.currentExtent.width, caps.currentExtent.height,
              caps.maxImageExtent.width, caps.maxImageExtent.height);
 
-    // Default the requested size based on the reported extent
-    if (caps.currentExtent.width != 0xFFFFFFFF)
-        w = PL_DEF(w, caps.currentExtent.width);
-    if (caps.currentExtent.height != 0xFFFFFFFF)
-        h = PL_DEF(h, caps.currentExtent.height);
-
-    // Otherwise, re-use the existing size if available
-    w = PL_DEF(w, info->imageExtent.width);
-    h = PL_DEF(h, info->imageExtent.height);
-
-    if (!w || !h) {
-        PL_ERR(vk, "Failed resizing swapchain: unknown size?");
-        goto error;
-    }
-
-    // Clamp the extent based on the supported limits
-    w = PL_CLAMP(w, caps.minImageExtent.width,  caps.maxImageExtent.width);
-    h = PL_CLAMP(h, caps.minImageExtent.height, caps.maxImageExtent.height);
-    info->imageExtent = (VkExtent2D) { w, h };
-
     // We just request whatever makes sense, and let the pl_vk decide what
     // pl_tex_params that translates to. That said, we still need to intersect
     // the swapchain usage flags with the format usage flags
     VkImageUsageFlags req_flags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    VkImageUsageFlags opt_flags = VK_IMAGE_USAGE_STORAGE_BIT;
+    VkImageUsageFlags opt_flags = p->params.disable_storage
+                                ? 0 : VK_IMAGE_USAGE_STORAGE_BIT;
 
     info->imageUsage = caps.supportedUsageFlags & (req_flags | opt_flags);
     VkFormatProperties fmtprop = {0};
@@ -754,10 +782,11 @@ static bool vk_sw_recreate(pl_swapchain sw, int w, int h)
     uint32_t num_images = 0;
     char name[32];
 
-    if (!update_swapchain_info(p, &p->protoInfo, w, h))
-        return false;
-
     VkSwapchainCreateInfoKHR sinfo = p->protoInfo;
+    struct vk_swapchain_geometry geometry;
+    enum pl_alpha_mode alpha;
+    if (!update_swapchain_info(p, &sinfo, w, h, &geometry, &alpha))
+        return false;
 
     VkSwapchainPresentModesCreateInfoKHR pminfo = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_KHR,
@@ -777,11 +806,6 @@ static bool vk_sw_recreate(pl_swapchain sw, int w, int h)
         vk_link_struct(&sinfo, &fsinfo);
 #endif
 
-    p->suboptimal = false;
-    p->needs_recreate = false;
-    p->cur_width = sinfo.imageExtent.width;
-    p->cur_height = sinfo.imageExtent.height;
-
     PL_DEBUG(sw, "(Re)creating swapchain of size %dx%d",
              sinfo.imageExtent.width,
              sinfo.imageExtent.height);
@@ -799,6 +823,7 @@ static bool vk_sw_recreate(pl_swapchain sw, int w, int h)
     current->last_imgidx = -1;
     VkResult res = vk->CreateSwapchainKHR(vk->dev, &sinfo, PL_VK_ALLOC, &current->swapchain);
     PL_VK_ASSERT(res, "vk->CreateSwapchainKHR(...)");
+    current->present.feedback.generation = ++p->generation;
 
     // Get the new swapchain images
     VK(vk->GetSwapchainImagesKHR(vk->dev, current->swapchain, &num_images, NULL));
@@ -844,6 +869,18 @@ static bool vk_sw_recreate(pl_swapchain sw, int w, int h)
         PL_ARRAY_APPEND(current, current->fences_out, fence);
     }
 
+    // Publish geometry only after the new swapchain is fully initialized.
+    // The prototype must not retain pointers to stack-allocated extension data.
+    p->protoInfo = sinfo;
+    p->protoInfo.pNext = NULL;
+    p->protoInfo.oldSwapchain = VK_NULL_HANDLE;
+    p->cur_width = geometry.width;
+    p->cur_height = geometry.height;
+    current->rotation = geometry.rotation;
+    p->color_repr.alpha = alpha;
+    p->suboptimal = false;
+    p->needs_recreate = false;
+
     // Note: `p->color_space.hdr` is (re-)applied by `set_hdr_metadata`
     map_color_space(sinfo.imageColorSpace, &p->color_space);
 
@@ -865,6 +902,7 @@ error:
     PL_ERR(vk, "Failed (re)creating swapchain!");
     swapchain_destroy(sw, &p->current, UINT64_MAX);
     p->cur_width = p->cur_height = 0;
+    p->needs_recreate = true;
     return false;
 }
 
@@ -915,6 +953,7 @@ static bool vk_sw_start_frame(pl_swapchain sw,
             *out_frame = (struct pl_swapchain_frame) {
                 .fbo = p->current->images.elem[imgidx],
                 .flipped = false,
+                .rotation = p->current->rotation,
                 .color_repr = p->color_repr,
                 .color_space = p->color_space,
             };
@@ -943,13 +982,6 @@ error:
     return false;
 }
 
-static void present_cb(struct priv *p, void *arg)
-{
-    (void) pl_rc_deref(&p->frames_in_flight);
-}
-
-VK_CB_FUNC_DEF(present_cb);
-
 static bool vk_sw_submit_frame(pl_swapchain sw)
 {
     pl_gpu gpu = sw->gpu;
@@ -958,16 +990,19 @@ static bool vk_sw_submit_frame(pl_swapchain sw)
     struct vk_swapchain *current = p->current;
     pl_assert(current);
     pl_assert(current->last_imgidx >= 0);
+    struct vk_present_history *history = &current->present;
+    history->feedback.latest_submit_id = 0;
     uint32_t idx = current->last_imgidx;
     VkSemaphore sem_out = current->sems_out.elem[idx];
     current->last_imgidx = -1;
 
-    bool held = pl_vulkan_hold_ex(gpu, pl_vulkan_hold_params(
+    int qidx;
+    bool held = vk_tex_hold(gpu, pl_vulkan_hold_params(
         .tex        = current->images.elem[idx],
         .layout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
         .qf         = VK_QUEUE_FAMILY_IGNORED,
         .semaphore  = { sem_out },
-    ));
+    ), &p->frames_in_flight, &qidx);
 
     if (!held) {
         PL_ERR(gpu, "Failed holding swapchain image for presentation");
@@ -975,21 +1010,7 @@ static bool vk_sw_submit_frame(pl_swapchain sw)
         return false;
     }
 
-    struct vk_cmd *cmd = pl_vk_steal_cmd(gpu);
-    if (!cmd) {
-        pl_mutex_unlock(&p->lock);
-        return false;
-    }
-
-    pl_rc_ref(&p->frames_in_flight);
-    vk_cmd_callback(cmd, VK_CB_FUNC(present_cb), p, NULL);
-    if (!vk_cmd_submit(&cmd)) {
-        pl_mutex_unlock(&p->lock);
-        return false;
-    }
-
     struct vk_cmdpool *pool = vk->pool_graphics;
-    int qidx = pool->idx_queues;
     VkQueue queue = pool->queues[qidx];
 
     vk_rotate_queues(p->vk);
@@ -1016,9 +1037,23 @@ static bool vk_sw_submit_frame(pl_swapchain sw)
         pinfo.pNext = &fenceInfo;
     }
 
+    VkPresentTimeGOOGLE timing = {0};
+    VkPresentTimesInfoGOOGLE times = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+        .swapchainCount = 1,
+        .pTimes = &timing,
+    };
+    if (vk->GetPastPresentationTimingGOOGLE && present_time(sw) &&
+        history->next_id < UINT32_MAX) {
+        timing.presentID = ++history->next_id;
+        vk_link_struct(&pinfo, &times);
+    }
+
     PL_TRACE(vk, "vkQueuePresentKHR waits on 0x%"PRIx64, (uint64_t) sem_out);
     vk->lock_queue(vk->queue_ctx, pool->qf, qidx);
+    uint64_t begin = timing.presentID ? present_time(sw) : 0;
     VkResult res = vk->QueuePresentKHR(queue, &pinfo);
+    vk_present_submit(history, timing.presentID, begin, res);
     vk->unlock_queue(vk->queue_ctx, pool->qf, qidx);
     pl_mutex_unlock(&p->lock);
 
@@ -1064,8 +1099,23 @@ static bool vk_sw_resize(pl_swapchain sw, int *width, int *height)
     bool width_changed = *width && *width != p->cur_width,
          height_changed = *height && *height != p->cur_height;
 
-    if (p->suboptimal || p->needs_recreate || width_changed || height_changed)
-        ok = vk_sw_recreate(sw, *width, *height);
+    bool recreate = p->suboptimal || p->needs_recreate || width_changed || height_changed;
+    if (p->params.pre_rotate && !recreate) {
+        // Same-sized rotations (e.g. 180 degrees) cannot be detected by size.
+        // Query on explicit resize, not on every frame or SUBOPTIMAL result.
+        VkSurfaceCapabilitiesKHR caps;
+        VkResult res = p->vk->GetPhysicalDeviceSurfaceCapabilitiesKHR(
+            p->vk->physd, p->surf, &caps);
+        if (res != VK_SUCCESS) {
+            PL_ERR(sw, "Failed querying surface orientation: %s", vk_res_str(res));
+            ok = false;
+        } else {
+            recreate = caps.currentTransform != p->protoInfo.preTransform;
+        }
+    }
+    // A hidden surface is no error, `vk_sw_start_frame` fails until it is back
+    if (ok && recreate)
+        ok = vk_sw_recreate(sw, *width, *height) || p->hidden;
 
     *width = p->cur_width;
     *height = p->cur_height;

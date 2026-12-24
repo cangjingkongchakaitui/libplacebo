@@ -9,18 +9,16 @@ foreach t : tests
   if t == 'opengl_surfaceless.c'
     deps += glad_dep
   endif
-  if t == 'vulkan.c'
+  if t in ['vulkan.c', 'vulkan_geometry.c', 'vulkan_present.c']
     deps += vulkan_headers
   endif
   sources = []
   if gpu_tests.contains(t)
     sources += 'gpu_tests.c'
   endif
-  # TODO: Define objects in tdep_static once Meson 1.1.0 is ok to use
   ts += { 'test': t,
           'sources': sources,
-          'deps': deps,
-          'objects': lib.extract_all_objects(recursive: false) }
+          'deps': deps }
 endforeach
 
 dav1d = dependency('dav1d', required: false)
@@ -33,7 +31,11 @@ lavc = dependency('libavcodec', required: false)
 lavf = dependency('libavformat', required: false)
 libav_found = lavu.found() and lavc.found() and lavf.found()
 if libav_found
-  ts += { 'test': 'libav.c', 'deps': [lavu, lavc, lavf, tdep_shared] }
+  deps = [lavu, lavc, lavf, tdep_shared]
+  if components.get('vulkan')
+    deps += vulkan_headers
+  endif
+  ts += { 'test': 'libav.c', 'deps': deps }
 endif
 
 foreach t : ts

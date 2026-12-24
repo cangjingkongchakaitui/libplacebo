@@ -74,6 +74,64 @@ static void vulkan_interop_tests(pl_vulkan pl_vk,
     }
 }
 
+static void vulkan_mapped_buffer_pool_test(pl_gpu gpu)
+{
+    const struct pl_buf_params params = {
+        .size = 1 << 20,
+        .host_mapped = true,
+    };
+    pl_buf first = pl_buf_create(gpu, &params);
+    pl_buf second = pl_buf_create(gpu, &params);
+    REQUIRE(first && first->data);
+    REQUIRE(second && second->data);
+
+    const struct pl_buf_vk *first_vk = PL_PRIV(first);
+    const struct pl_buf_vk *second_vk = PL_PRIV(second);
+    REQUIRE_CMP((VkDeviceSize) second_vk->mem.shared_mem.size, ==,
+                second_vk->mem.size, PRIu64);
+
+    VkDeviceMemory memory = first_vk->mem.vkmem;
+    pl_buf_destroy(gpu, &first);
+    pl_buf reused = pl_buf_create(gpu, &params);
+    REQUIRE(reused && reused->data);
+    const struct pl_buf_vk *reused_vk = PL_PRIV(reused);
+    REQUIRE(reused_vk->mem.vkmem == memory);
+
+    pl_buf_destroy(gpu, &reused);
+    pl_buf_destroy(gpu, &second);
+}
+
+static void vulkan_texture_hold_test(pl_vulkan vk)
+{
+    pl_gpu gpu = vk->gpu;
+    pl_tex tex = pl_tex_create(gpu, pl_tex_params(
+        .w = 16, .h = 16, .format = pl_find_named_fmt(gpu, "rgba8"),
+        .blit_dst = true,
+    ));
+    REQUIRE(tex);
+    VkSemaphore sem = pl_vulkan_sem_create(gpu, pl_vulkan_sem_params(
+        .type = VK_SEMAPHORE_TYPE_TIMELINE,
+    ));
+    REQUIRE(sem);
+    const struct pl_vulkan_hold_params hold = {
+        .tex = tex,
+        .layout = VK_IMAGE_LAYOUT_GENERAL,
+        .qf = VK_QUEUE_FAMILY_IGNORED,
+        .semaphore = {sem, 1},
+    };
+    pl_rc_t pending;
+    atomic_init(&pending, 0);
+    int queue_index;
+    pl_tex_clear(gpu, tex, (float[4]){0});
+    REQUIRE(vk_tex_hold(gpu, &hold, &pending, &queue_index));
+    REQUIRE(queue_index >= 0 && queue_index < vk->queue_graphics.count);
+    REQUIRE(pl_rc_count(&pending) == 1);
+    pl_gpu_finish(gpu);
+    REQUIRE(pl_rc_count(&pending) == 0);
+    pl_vulkan_sem_destroy(gpu, &sem);
+    pl_tex_destroy(gpu, &tex);
+}
+
 static void vulkan_swapchain_tests(pl_vulkan vk, VkSurfaceKHR surf)
 {
     if (!surf)
@@ -115,8 +173,58 @@ static void vulkan_swapchain_tests(pl_vulkan vk, VkSurfaceKHR surf)
     pl_swapchain_destroy(&sw);
 }
 
+static void vulkan_ext_features_tests(void)
+{
+    const VkPhysicalDeviceFeatures2 none = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+    };
+
+    // A feature can be in the struct of its extension or in the one of the
+    // version that the extension was promoted to
+    const char *ext = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME;
+    REQUIRE(!vk_ext_features_enabled(ext, &none));
+    REQUIRE(vk_ext_features_enabled(ext, &(VkPhysicalDeviceFeatures2) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &(VkPhysicalDeviceSynchronization2Features) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+            .synchronization2 = true,
+        },
+    }));
+    REQUIRE(vk_ext_features_enabled(ext, &(VkPhysicalDeviceFeatures2) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &(VkPhysicalDeviceVulkan13Features) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .synchronization2 = true,
+        },
+    }));
+    REQUIRE(!vk_ext_features_enabled(ext, &(VkPhysicalDeviceFeatures2) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &(VkPhysicalDeviceVulkan13Features) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            .maintenance4 = true,
+        },
+    }));
+
+    // One of several features is enough for this extension
+    ext = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
+    REQUIRE(!vk_ext_features_enabled(ext, &none));
+    REQUIRE(vk_ext_features_enabled(ext, &(VkPhysicalDeviceFeatures2) {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &(VkPhysicalDeviceVulkan12Features) {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            .shaderInt8 = true,
+        },
+    }));
+
+    // No features, and features that only come with other extensions
+    REQUIRE(vk_ext_features_enabled(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, &none));
+    REQUIRE(vk_ext_features_enabled(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &none));
+}
+
 int main()
 {
+    vulkan_ext_features_tests();
+
     pl_log log = pl_test_logger();
     pl_vk_inst inst = pl_vk_inst_create(log, pl_vk_inst_params(
         .debug = true,
@@ -200,6 +308,7 @@ int main()
         if (!vk)
             continue;
 
+        vulkan_mapped_buffer_pool_test(vk->gpu);
         gpu_shader_tests(vk->gpu);
         vulkan_swapchain_tests(vk, surf);
 
@@ -221,7 +330,10 @@ int main()
             .queue_transfer = vk->queue_transfer,
         ));
         REQUIRE(vk2);
+        REQUIRE_CMP(vk2->num_extensions, ==, vk->num_extensions, "d");
         pl_vulkan_destroy(&vk2);
+
+        vulkan_texture_hold_test(vk);
 
         // Run these tests last because they disable some validation layers
 #ifdef PL_HAVE_UNIX

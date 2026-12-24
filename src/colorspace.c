@@ -176,8 +176,13 @@ void pl_color_repr_merge(struct pl_color_repr *orig, const struct pl_color_repr 
 
 enum pl_color_levels pl_color_levels_guess(const struct pl_color_repr *repr)
 {
-    if (repr->sys == PL_COLOR_SYSTEM_DOLBYVISION)
+    switch (repr->sys) {
+    case PL_COLOR_SYSTEM_DOLBYVISION:
+    case PL_COLOR_SYSTEM_YCGCO_RE:
+    case PL_COLOR_SYSTEM_YCGCO_RO:
         return PL_COLOR_LEVELS_FULL;
+    default: break;
+    }
 
     if (repr->levels)
         return repr->levels;
@@ -203,7 +208,8 @@ float pl_color_repr_normalize(struct pl_color_repr *repr)
     if (!tex_bits)
         tex_bits = col_bits = 8;
 
-    if (pl_color_levels_guess(repr) == PL_COLOR_LEVELS_LIMITED) {
+    const bool limited = pl_color_levels_guess(repr) == PL_COLOR_LEVELS_LIMITED;
+    if (limited) {
         // Limit range is always shifted directly
         scale *= (float) (1LL << tex_bits) / (1LL << col_bits);
     } else {
@@ -211,8 +217,73 @@ float pl_color_repr_normalize(struct pl_color_repr *repr)
         scale *= ((1LL << tex_bits) - 1.) / ((1LL << col_bits) - 1.);
     }
 
+    // The result is a signal of the sample depth when limited range, and of
+    // the color depth when full range
+    if (bits->sample_depth || bits->color_depth)
+        bits->sample_depth = limited ? tex_bits : col_bits;
     bits->color_depth = bits->sample_depth;
     return scale;
+}
+
+float pl_color_repr_code_scale(struct pl_color_repr *repr, int *out_depth)
+{
+    struct pl_bit_encoding *bits = &repr->bits;
+    int tex_bits = PL_DEF(bits->sample_depth, bits->color_depth);
+    int col_bits = PL_DEF(bits->color_depth, bits->sample_depth);
+    if (!tex_bits)
+        tex_bits = col_bits = 8;
+
+    float scale = ((1LL << tex_bits) - 1.) / (1LL << bits->bit_shift);
+    if (out_depth)
+        *out_depth = col_bits;
+
+    bits->bit_shift = 0;
+    if (bits->sample_depth || bits->color_depth)
+        bits->sample_depth = col_bits;
+    bits->color_depth = bits->sample_depth;
+    return scale;
+}
+
+void pl_color_repr_limits(const struct pl_color_repr *repr,
+                          float out_min[4], float out_max[4])
+{
+    const struct pl_bit_encoding *bits = &repr->bits;
+    int tex_bits = PL_DEF(bits->sample_depth, bits->color_depth);
+    int col_bits = PL_DEF(bits->color_depth,  bits->sample_depth);
+    if (!tex_bits)
+        tex_bits = col_bits = 8;
+
+    const float max_value = ((1LL << col_bits) - 1) << bits->bit_shift;
+    float ymin, ymax, cmin, cmax;
+    if (pl_color_levels_guess(repr) == PL_COLOR_LEVELS_LIMITED) {
+        const int shift = col_bits + bits->bit_shift - 8;
+        ymin = cmin = 16 << shift;
+        ymax = 235 << shift;
+        cmax = 240 << shift;
+    } else {
+        ymin = cmin = 0;
+        ymax = cmax = max_value;
+    }
+
+    if (repr->sys == PL_COLOR_SYSTEM_YCGCO_RE || repr->sys == PL_COLOR_SYSTEM_YCGCO_RO) {
+        const int additional_bits = repr->sys == PL_COLOR_SYSTEM_YCGCO_RE ? 2 : 1;
+        const int max_y = (1LL << (col_bits - additional_bits)) - 1;
+        const int mid_c =  1LL << (col_bits - 1);
+        ymin = 0;
+        ymax = max_y << bits->bit_shift;
+        cmin = (mid_c - max_y) << bits->bit_shift;
+        cmax = (mid_c + max_y) << bits->bit_shift;
+    }
+
+    const float scale = 1.0f / ((1LL << tex_bits) - 1.0f);
+    for (int i = 0; i < 3; i++) {
+        out_min[i] = scale * (i ? cmin : ymin);
+        out_max[i] = scale * (i ? cmax : ymax);
+    }
+
+    // Alpha is always full range
+    out_min[3] = 0.0f;
+    out_max[3] = scale * max_value;
 }
 
 bool pl_color_primaries_is_wide_gamut(enum pl_color_primaries prim)
@@ -309,6 +380,7 @@ const char *const pl_color_transfer_names[PL_COLOR_TRC_COUNT] = {
     [PL_COLOR_TRC_S_LOG1]       = "Sony S-Log1",
     [PL_COLOR_TRC_S_LOG2]       = "Sony S-Log2",
     [PL_COLOR_TRC_SCRGB]        = "IEC 61966-2-2 scRGB (extended linear BT.709)",
+    [PL_COLOR_TRC_LINEAR_HDR]   = "Normalized absolute linear HDR",
 };
 
 const char *pl_color_transfer_name(enum pl_color_transfer trc)
@@ -318,7 +390,7 @@ const char *pl_color_transfer_name(enum pl_color_transfer trc)
 }
 
 // HLG 75% value (scene-referred)
-#define HLG_75 3.17955
+#define HLG_75 3.1795507250520861
 
 float pl_color_transfer_nominal_peak(enum pl_color_transfer trc)
 {
@@ -336,18 +408,23 @@ float pl_color_transfer_nominal_peak(enum pl_color_transfer trc)
     case PL_COLOR_TRC_PRO_PHOTO:
     case PL_COLOR_TRC_ST428:
         return 1.0;
-    // scRGB has no nominal peak since it's a linear transfer function used with
-    // 16hf values. Define it to 10000 nits, same as PQ.
+    // Extended linear HDR has no encoding bound. Use PQ's nominal 10000 nits.
+    case PL_COLOR_TRC_LINEAR_HDR:
     case PL_COLOR_TRC_SCRGB:
     case PL_COLOR_TRC_PQ:       return 10000.0 / PL_COLOR_SDR_WHITE;
     case PL_COLOR_TRC_HLG:      return 12.0 / HLG_75;
-    case PL_COLOR_TRC_V_LOG:    return 46.0855;
-    case PL_COLOR_TRC_S_LOG1:   return 6.52;
-    case PL_COLOR_TRC_S_LOG2:   return 9.212;
+    case PL_COLOR_TRC_V_LOG:    return 46.085527956740347;
+    case PL_COLOR_TRC_S_LOG1:   return 6.5199911877014845;
+    case PL_COLOR_TRC_S_LOG2:   return 9.2121165813330652;
     case PL_COLOR_TRC_COUNT: break;
     }
 
     pl_unreachable();
+}
+
+bool pl_color_transfer_is_normalized_linear(enum pl_color_transfer trc)
+{
+    return trc == PL_COLOR_TRC_LINEAR || trc == PL_COLOR_TRC_LINEAR_HDR;
 }
 
 const struct pl_hdr_metadata pl_hdr_metadata_empty = {0};
@@ -356,7 +433,7 @@ const struct pl_hdr_metadata pl_hdr_metadata_hdr10 ={
         .red   = {0.708,    0.292},
         .green = {0.170,    0.797},
         .blue  = {0.131,    0.046},
-        .white = {0.31271,  0.32902},
+        .white = {0.3127,   0.3290},
     },
     .min_luma = 0,
     .max_luma = 10000,
@@ -376,7 +453,7 @@ float pl_hdr_rescale(enum pl_hdr_scaling from, enum pl_hdr_scaling to, float x)
     // Convert input to PL_SCALE_RELATIVE
     switch (from) {
     case PL_HDR_PQ:
-        x = powf(x, 1.0f / PQ_M2);
+        x = powf(fminf(x, 1.0f), 1.0f / PQ_M2);
         x = fmaxf(x - PQ_C1, 0.0f) / (PQ_C2 - PQ_C3 * x);
         x = powf(x, 1.0f / PQ_M1);
         x *= 10000.0f;
@@ -539,6 +616,7 @@ bool pl_color_space_is_black_scaled(const struct pl_color_space *csp)
     case PL_COLOR_TRC_HLG:
         return true;
 
+    case PL_COLOR_TRC_LINEAR_HDR:
     case PL_COLOR_TRC_BT_1886:
     case PL_COLOR_TRC_PQ:
     case PL_COLOR_TRC_SCRGB:
@@ -564,7 +642,7 @@ bool pl_color_space_is_black_scaled(const struct pl_color_space *csp)
 
 void pl_color_linearize(const struct pl_color_space *csp, float color[3])
 {
-    if (csp->transfer == PL_COLOR_TRC_LINEAR)
+    if (pl_color_transfer_is_normalized_linear(csp->transfer))
         return;
 
     float csp_min, csp_max;
@@ -608,7 +686,7 @@ void pl_color_linearize(const struct pl_color_space *csp, float color[3])
         MAP3(52.37f/48 * powf(X, 2.6f));
         goto scale_out;
     case PL_COLOR_TRC_PQ:
-        MAP3(powf(X, 1 / PQ_M2));
+        MAP3(powf(fminf(X, 1), 1 / PQ_M2));
         MAP3(fmaxf(X - PQ_C1, 0) / (PQ_C2 - PQ_C3 * X));
         MAP3(10000 / PL_COLOR_SDR_WHITE * powf(X, 1 / PQ_M1));
         goto scale_out;
@@ -624,8 +702,8 @@ void pl_color_linearize(const struct pl_color_space *csp, float color[3])
                       : 4 * X * X);
         // OOTF
         float luma = coef[0] * color[0] + coef[1] * color[1] + coef[2] * color[2];
-        luma = powf(fmaxf(luma / 12, 0), y - 1);
-        MAP3(luma * X / 12);
+        luma = luma > 0 ? powf(luma / 12, y - 1) : 0;
+        MAP3(csp_max * luma * X / 12);
         goto scale_out;
     }
     case PL_COLOR_TRC_V_LOG:
@@ -633,7 +711,8 @@ void pl_color_linearize(const struct pl_color_space *csp, float color[3])
                          : (X - 0.125f) / 5.6f);
         goto scale_out;
     case PL_COLOR_TRC_S_LOG1:
-        MAP3(powf(10, (X - SLOG_C) / SLOG_A) - SLOG_B);
+        MAP3(X >= SLOG_Q ? powf(10, (X - SLOG_C) / SLOG_A) - SLOG_B
+                         : (X - SLOG_Q) / 5);
         goto scale_out;
     case PL_COLOR_TRC_S_LOG2:
         MAP3(X >= SLOG_Q ? (powf(10, (X - SLOG_C) / SLOG_A) - SLOG_B) / SLOG_K2
@@ -643,6 +722,7 @@ void pl_color_linearize(const struct pl_color_space *csp, float color[3])
         MAP3(X * (PL_COLOR_SCRGB_WHITE / PL_COLOR_SDR_WHITE));
         return;
     case PL_COLOR_TRC_LINEAR:
+    case PL_COLOR_TRC_LINEAR_HDR:
     case PL_COLOR_TRC_COUNT:
         break;
     }
@@ -656,7 +736,7 @@ scale_out:
 
 void pl_color_delinearize(const struct pl_color_space *csp, float color[3])
 {
-    if (csp->transfer == PL_COLOR_TRC_LINEAR)
+    if (pl_color_transfer_is_normalized_linear(csp->transfer))
         return;
 
     float csp_min, csp_max;
@@ -700,7 +780,7 @@ void pl_color_delinearize(const struct pl_color_space *csp, float color[3])
         MAP3(powf(X * 48/52.37f, 1/2.6f));
         return;
     case PL_COLOR_TRC_PRO_PHOTO:
-        MAP3(X >= 0.001953f ? powf(X, 1/1.8f) : 16 * X);
+        MAP3(X >= 0.001953125f ? powf(X, 1/1.8f) : 16 * X);
         return;
     case PL_COLOR_TRC_PQ:
         MAP3(powf(X * PL_COLOR_SDR_WHITE / 10000, PQ_M1));
@@ -714,7 +794,7 @@ void pl_color_delinearize(const struct pl_color_space *csp, float color[3])
         const float *coef = rgb2xyz.m[1];
         // OOTF^-1
         float luma = coef[0] * color[0] + coef[1] * color[1] + coef[2] * color[2];
-        luma = fmaxf(1e-6f, powf(luma / csp_max, (1 - y) / y));
+        luma = luma > 0 ? powf(luma / csp_max, (1 - y) / y) : 0;
         MAP3(12 / csp_max * luma * X);
         // OETF
         MAP3(X > 1 ? HLG_A * logf(X - HLG_B) + HLG_C : 0.5f * sqrtf(X));
@@ -726,16 +806,18 @@ void pl_color_delinearize(const struct pl_color_space *csp, float color[3])
                         : 5.6f * X + 0.125f);
         return;
     case PL_COLOR_TRC_S_LOG1:
-        MAP3(SLOG_A * log10f(X + SLOG_B) + SLOG_C);
+        MAP3(X >= 0 ? SLOG_A * log10f(X + SLOG_B) + SLOG_C
+                    : 5 * X + SLOG_Q);
         return;
     case PL_COLOR_TRC_S_LOG2:
-        MAP3(X >= 0 ? SLOG_A * log10f(SLOG_B * X + SLOG_C)
+        MAP3(X >= 0 ? SLOG_A * log10f(SLOG_K2 * X + SLOG_B) + SLOG_C
                     : SLOG_P * X + SLOG_Q);
         return;
     case PL_COLOR_TRC_SCRGB:
         MAP3(X * (PL_COLOR_SDR_WHITE / PL_COLOR_SCRGB_WHITE));
         return;
     case PL_COLOR_TRC_LINEAR:
+    case PL_COLOR_TRC_LINEAR_HDR:
     case PL_COLOR_TRC_COUNT:
         break;
     }
@@ -909,6 +991,7 @@ static void infer_both_ref(struct pl_color_space *space,
             space->transfer = ref->transfer;
             break;
         case PL_COLOR_TRC_PQ:
+        case PL_COLOR_TRC_LINEAR_HDR:
         case PL_COLOR_TRC_HLG:
         case PL_COLOR_TRC_V_LOG:
         case PL_COLOR_TRC_S_LOG1:
@@ -1403,9 +1486,9 @@ const pl_matrix3x3 pl_ipt_lms2ipt = {{
 
 // Numerically inverted from the matrix above
 const pl_matrix3x3 pl_ipt_ipt2lms = {{
-    { 1.0,  0.0975689,  0.205226 },
-    { 1.0, -0.1138760,  0.133217 },
-    { 1.0,  0.0326151, -0.676887 },
+    { 1.0,  0.097568930514613919,  0.2052264331645916 },
+    { 1.0, -0.11387648547314712,   0.13321715836999806 },
+    { 1.0,  0.032615109917066409, -0.67688718306917931 },
 }};
 
 const struct pl_cone_params pl_vision_normal        = {PL_CONE_NONE, 1.0};
@@ -1612,11 +1695,15 @@ bool pl_primaries_superset(const struct pl_raw_primaries *a,
 
 bool pl_primaries_valid(const struct pl_raw_primaries *prim)
 {
-    // Test to see if the primaries form a valid triangle (nonzero area)
-    float area = (prim->blue.x - prim->green.x) * (prim->red.y  - prim->green.y)
-               - (prim->red.x  - prim->green.x) * (prim->blue.y - prim->green.y);
+    // The white point must lie strictly inside the triangle spanned by the
+    // primaries, otherwise the RGB<->XYZ matrix is singular. This also rejects
+    // a degenerate triangle, as the three signed areas sum to its area.
+    float d1 = test_point_line(prim->white, prim->red,   prim->green),
+          d2 = test_point_line(prim->white, prim->green, prim->blue),
+          d3 = test_point_line(prim->white, prim->blue,  prim->red);
 
-    return fabs(area) > 1e-6 && test_point_gamut(prim->white, prim);
+    return (d1 >  1e-6f && d2 >  1e-6f && d3 >  1e-6f) ||
+           (d1 < -1e-6f && d2 < -1e-6f && d3 < -1e-6f);
 }
 
 static inline float xy_dist2(struct pl_cie_xy a, struct pl_cie_xy b)
@@ -1730,13 +1817,24 @@ static inline void apply_hue_sat(pl_matrix3x3 *m,
 pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
                                      const struct pl_color_adjustment *params)
 {
-    params = PL_DEF(params, &pl_color_adjustment_neutral);
+    return pl_color_repr_decode_ex(repr, pl_color_repr_decode_params(
+        .adjustment = params,
+    ));
+}
+
+pl_transform3x3 pl_color_repr_decode_ex(struct pl_color_repr *repr,
+                                        const struct pl_color_repr_decode_params *dparams)
+{
+    static const struct pl_color_repr_decode_params dparams_def = {0};
+    dparams = PL_DEF(dparams, &dparams_def);
+    const struct pl_color_adjustment *params =
+        PL_DEF(dparams->adjustment, &pl_color_adjustment_neutral);
 
     pl_matrix3x3 m;
     switch (repr->sys) {
     case PL_COLOR_SYSTEM_BT_709:     m = luma_coeffs(0.2126, 0.7152, 0.0722); break;
     case PL_COLOR_SYSTEM_BT_601:     m = luma_coeffs(0.2990, 0.5870, 0.1140); break;
-    case PL_COLOR_SYSTEM_SMPTE_240M: m = luma_coeffs(0.2122, 0.7013, 0.0865); break;
+    case PL_COLOR_SYSTEM_SMPTE_240M: m = luma_coeffs(0.2120, 0.7010, 0.0870); break;
     case PL_COLOR_SYSTEM_BT_2020_NC: m = luma_coeffs(0.2627, 0.6780, 0.0593); break;
     case PL_COLOR_SYSTEM_BT_2020_C:
         // Note: This outputs into the [-0.5,0.5] range for chroma information.
@@ -1748,23 +1846,22 @@ pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
         break;
     case PL_COLOR_SYSTEM_BT_2100_PQ: {
         // Reversed from the matrix in the spec, hard-coded for efficiency
-        // and precision reasons. Exact values truncated from ITU-T H-series
-        // Supplement 18.
-        static const float lm_t = 0.008609, lm_p = 0.111029625;
+        // and precision reasons
+        static const float lm_t = 0.0086090370379327566, lm_p = 0.11102962500302596;
         m = (pl_matrix3x3) {{
             {1.0,  lm_t,  lm_p},
             {1.0, -lm_t, -lm_p},
-            {1.0, 0.560031, -0.320627},
+            {1.0, 0.56003133571067912, -0.32062717498731885},
         }};
         break;
     }
     case PL_COLOR_SYSTEM_BT_2100_HLG: {
-        // Similar to BT.2100 PQ, exact values truncated from WolframAlpha
-        static const float lm_t = 0.01571858011, lm_p = 0.2095810681;
+        // Similar to BT.2100 PQ
+        static const float lm_t = 0.015718580108730413, lm_p = 0.2095810681164055;
         m = (pl_matrix3x3) {{
             {1.0,  lm_t,  lm_p},
             {1.0, -lm_t, -lm_p},
-            {1.0, 1.02127108, -0.605274491},
+            {1.0, 1.0212710798422343, -0.60527449099243151},
         }};
         break;
     }
@@ -1791,10 +1888,11 @@ pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
         m = pl_matrix3x3_identity;
         break;
     case PL_COLOR_SYSTEM_XYZ: {
-        // For lack of anything saner to do, just assume the caller wants
-        // DCI-P3 primaries, which is a reasonable assumption.
-        const struct pl_raw_primaries *dst = pl_raw_primaries_get(PL_COLOR_PRIM_DCI_P3);
-        m = pl_get_xyz2rgb_matrix(dst);
+        // XYZ is device-independent, so the choice of primaries here decides
+        // the adopted white point (which XYZ value becomes RGB white). Default
+        // to DCI-P3, the reference space of DCDM X'Y'Z' (ST 428-1).
+        enum pl_color_primaries prim = PL_DEF(dparams->primaries, PL_COLOR_PRIM_DCI_P3);
+        m = pl_get_xyz2rgb_matrix(pl_raw_primaries_get(prim));
         break;
     }
     case PL_COLOR_SYSTEM_COUNT:
@@ -1824,11 +1922,13 @@ pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
     }
 
     pl_transform3x3 out = { .mat = m };
-    int bit_depth = PL_DEF(repr->bits.sample_depth,
-                    PL_DEF(repr->bits.color_depth, 8));
+    int tex_bits = PL_DEF(repr->bits.sample_depth, repr->bits.color_depth);
+    int col_bits = PL_DEF(repr->bits.color_depth,  repr->bits.sample_depth);
+    if (!tex_bits)
+        tex_bits = col_bits = 8;
 
     double ymax, ymin, cmax, cmid;
-    double scale = (1LL << bit_depth) / ((1LL << bit_depth) - 1.0);
+    double scale = (1LL << tex_bits) / ((1LL << tex_bits) - 1.0);
 
     switch (pl_color_levels_guess(repr)) {
     case PL_COLOR_LEVELS_LIMITED: {
@@ -1845,7 +1945,9 @@ pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
         ymax = 1.0;
         ymin = 0.0;
         cmax = 1.0;
-        cmid = 128 / 256. * scale; // *not* exactly 0.5
+
+        double cscale = (1LL << col_bits) / ((1LL << col_bits) - 1.0);
+        cmid = 128 / 256. * cscale; // *not* exactly 0.5
         break;
     default:
         pl_unreachable();
@@ -1856,11 +1958,11 @@ pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
 
     if (repr->sys == PL_COLOR_SYSTEM_YCGCO_RE || repr->sys == PL_COLOR_SYSTEM_YCGCO_RO) {
         int additional_bits = repr->sys == PL_COLOR_SYSTEM_YCGCO_RE ? 2 : 1;
-        double max_y = (1LL << (bit_depth - additional_bits)) - 1;
-        double max_c = (1LL << (bit_depth)) - 1;
+        double max_y = (1LL << (col_bits - additional_bits)) - 1;
+        double max_c = (1LL << col_bits) - 1;
         ymul = cmul = max_c / max_y;
         ymin = 0;
-        cmid = (1 << (bit_depth - 1)) / max_c;
+        cmid = (1LL << (col_bits - 1)) / max_c;
     }
 
     double mul[3]   = { ymul, ymul, ymul };
@@ -1868,11 +1970,11 @@ pl_transform3x3 pl_color_repr_decode(struct pl_color_repr *repr,
 
 #ifdef PL_HAVE_DOVI
     if (repr->sys == PL_COLOR_SYSTEM_DOLBYVISION) {
-        // The RPU matrix already includes levels normalization, but in this
-        // case we also have to respect the signalled color offsets
+        // The RPU matrix already includes levels normalization, and the
+        // signalled color offsets are in units of the composed signal
         for (int i = 0; i < 3; i++) {
             mul[i] = 1.0;
-            black[i] = repr->dovi->nonlinear_offset[i] * scale;
+            black[i] = repr->dovi->nonlinear_offset[i];
         }
     } else
 #endif
@@ -1920,8 +2022,10 @@ bool pl_icc_profile_equal(const struct pl_icc_profile *p1,
 
 void pl_icc_profile_compute_signature(struct pl_icc_profile *profile)
 {
-    if (!profile->len)
+    if (!profile->len) {
         profile->signature = 0;
+        return;
+    }
 
     // In theory, we could get this value from the profile header itself if
     // lcms is available, but I'm not sure if it's even worth the trouble. Just

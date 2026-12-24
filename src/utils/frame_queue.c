@@ -61,10 +61,13 @@ struct entry {
 // Maximum number of not-yet-mapped frames to allow queueing in advance
 #define PREFETCH_FRAMES 2
 
+// Epsilon for comparing PTS values against derived the EOF timestamp.
+#define PTS_EPS 1e-6
+
 struct pool {
-    float samples[MAX_SAMPLES];
-    float estimate;
-    float sum;
+    double samples[MAX_SAMPLES];
+    double estimate;
+    double sum;
     int idx;
     int num;
     int total;
@@ -90,19 +93,19 @@ struct pl_queue_t {
     PL_ARRAY(struct entry *) queue;
     uint64_t signature;
     int threshold_frames;
-    bool want_frame;
-    bool eof;
+    int total_fields; // source fields ever seen
+    enum pl_queue_status status;
 
     // Average vsync/frame fps estimation state
     struct pool vps, fps;
-    float reported_vps;
-    float reported_fps;
+    double reported_vps;
+    double reported_fps;
     double prev_pts;
     double pts_offset;
 
     // Storage for temporary arrays
     PL_ARRAY(uint64_t) tmp_sig;
-    PL_ARRAY(float) tmp_ts;
+    PL_ARRAY(double) tmp_ts;
     PL_ARRAY(const struct pl_frame *) tmp_frame;
 
     // Queue of GPU objects to reuse
@@ -122,6 +125,9 @@ pl_queue pl_queue_create(pl_gpu gpu)
     int ret = pl_cond_init(&p->wakeup);
     if (ret) {
         PL_ERR(p, "Failed to init conditional variable: %d", ret);
+        pl_mutex_destroy(&p->lock_weak);
+        pl_mutex_destroy(&p->lock_strong);
+        pl_free(p);
         return NULL;
     }
     return p;
@@ -214,46 +220,43 @@ void pl_queue_reset(pl_queue p)
 
     for (int i = 0; i < p->queue.num; i++)
         entry_cull(p, p->queue.elem[i], false);
+    for (int n = 0; n < p->cache.num; n++) {
+        for (int i = 0; i < PL_ARRAY_SIZE(p->cache.elem[n].tex); i++)
+            pl_tex_destroy(p->gpu, &p->cache.elem[n].tex[i]);
+    }
 
-    *p = (struct pl_queue_t) {
-        .gpu = p->gpu,
-        .log = p->log,
-
-        // Reuse lock objects
-        .lock_strong = p->lock_strong,
-        .lock_weak = p->lock_weak,
-        .wakeup = p->wakeup,
-
-        // Explicitly preserve allocations
-        .queue.elem = p->queue.elem,
-        .tmp_sig.elem = p->tmp_sig.elem,
-        .tmp_ts.elem = p->tmp_ts.elem,
-        .tmp_frame.elem = p->tmp_frame.elem,
-
-        // Reuse GPU object cache entirely
-        .cache = p->cache,
-    };
+    // Reuse lock objects and preserve allocations, reset only the state
+    p->queue.num = 0;
+    p->signature = 0;
+    p->threshold_frames = 0;
+    p->total_fields = 0;
+    p->status = PL_QUEUE_OK;
+    p->vps = p->fps = (struct pool) {0};
+    p->reported_vps = p->reported_fps = 0;
+    p->prev_pts = p->pts_offset = 0;
+    p->tmp_sig.num = p->tmp_ts.num = p->tmp_frame.num = 0;
+    p->cache.num = 0;
 
     pl_cond_signal(&p->wakeup);
     pl_mutex_unlock(&p->lock_weak);
     pl_mutex_unlock(&p->lock_strong);
 }
 
-static inline float delta(float old, float new)
+static inline double delta(double old, double new)
 {
-    return fabsf((new - old) / PL_MIN(new, old));
+    return fabs((new - old) / PL_MIN(new, old));
 }
 
-static inline void default_estimate(struct pool *pool, float val)
+static inline void default_estimate(struct pool *pool, double val)
 {
     if (!pool->estimate && isnormal(val) && val > 0.0)
         pool->estimate = val;
 }
 
-static inline void update_estimate(struct pool *pool, float cur)
+static inline void update_estimate(struct pool *pool, double cur)
 {
     if (pool->num) {
-        static const float max_delta = 0.3;
+        static const double max_delta = 0.3;
         if (delta(pool->sum / pool->num, cur) > max_delta) {
             pool->sum = 0.0;
             pool->num = pool->idx = 0;
@@ -273,12 +276,45 @@ static inline void update_estimate(struct pool *pool, float cur)
         pool->estimate = pool->sum / pool->num;
 }
 
+static void retime_second_field(pl_queue p, double pts)
+{
+    struct entry *prev = NULL;
+    for (int i = 0; i < p->queue.num; i++) {
+        struct entry *entry = p->queue.elem[i];
+        struct entry *source = PL_DEF(entry->primary, entry);
+        if (source->pts < pts && (!prev || source->pts > prev->pts))
+            prev = source;
+    }
+    if (!prev || !prev->field || prev->src.duration)
+        return;
+
+    for (int i = 0; i < p->queue.num; i++) {
+        struct entry *field = p->queue.elem[i];
+        if (field->primary != prev)
+            continue;
+        // Replace the provisional estimate with the next source's actual PTS.
+        // The primary may already have been culled from the queue.
+        double midpoint = (prev->pts + pts) / 2;
+        // Once the first field was culled, moving the queue head into the
+        // future would leave a gap in the interval already being presented.
+        if (i == 0 && midpoint > field->pts)
+            return;
+        field->pts = midpoint;
+        PL_ARRAY_REMOVE_AT(p->queue, i);
+        int pos = p->queue.num;
+        while (pos > 0 && p->queue.elem[pos - 1]->pts > field->pts)
+            pos--;
+        PL_ARRAY_INSERT_AT(p, p->queue, pos, field);
+        return;
+    }
+}
+
 static void queue_push(pl_queue p, const struct pl_source_frame *src)
 {
-    if (p->eof && !src)
-        return; // ignore duplicate EOF
+    if (!src && (p->status == PL_QUEUE_EOF || p->status == PL_QUEUE_ERR))
+        return; // ignore duplicate EOF, or EOF after error
 
-    if (p->eof && src) {
+    if (p->status == PL_QUEUE_EOF && src) {
         PL_INFO(p, "Received frame after EOF signaled... discarding frame!");
         if (src->discard)
             src->discard(src);
@@ -289,8 +325,7 @@ static void queue_push(pl_queue p, const struct pl_source_frame *src)
 
     if (!src) {
         PL_TRACE(p, "Received EOF, draining frame queue...");
-        p->eof = true;
-        p->want_frame = false;
+        p->status = PL_QUEUE_EOF;
 
         const struct entry *last = p->queue.num ? p->queue.elem[p->queue.num - 1] : NULL;
         if (last && last->defer_second_field) {
@@ -301,13 +336,15 @@ static void queue_push(pl_queue p, const struct pl_source_frame *src)
         return;
     }
 
+    retime_second_field(p, src->pts);
+
     // Update FPS estimates if possible/reasonable
     default_estimate(&p->fps, src->first_field ? src->duration / 2 : src->duration);
     if (p->queue.num) {
         struct entry *last = p->queue.elem[p->queue.num - 1];
         double last_pts = last->pts;
-        float delta = src->pts - last_pts;
-        if (src->first_field != PL_FIELD_NONE && last->defer_second_field)
+        double delta = src->pts - last_pts;
+        if (last->defer_second_field)
             delta /= 2;
         if (delta <= 0.0f) {
             PL_DEBUG(p, "Non monotonically increasing PTS %f -> %f", last_pts, src->pts);
@@ -331,109 +368,141 @@ static void queue_push(pl_queue p, const struct pl_source_frame *src)
     PL_TRACE(p, "Added new frame id %"PRIu64" with PTS %f",
              entry->signature, entry->pts);
 
+    const bool interlaced = src->first_field != PL_FIELD_NONE;
+    p->total_fields += interlaced ? 2 : 1;
+
     // Insert new entry into the correct spot in the queue, sorted by PTS
-    for (int i = p->queue.num;; i--) {
-        if (i == 0 || p->queue.elem[i - 1]->pts <= entry->pts) {
-            if (src->first_field == PL_FIELD_NONE) {
-                // Progressive
-                PL_ARRAY_INSERT_AT(p, p->queue, i, entry);
-                break;
+    int i = p->queue.num;
+    while (i > 0 && p->queue.elem[i - 1]->pts > entry->pts)
+        i--;
+    struct entry *prev = i > 0 ? p->queue.elem[i - 1] : NULL;
+    struct entry *next = i < p->queue.num ? p->queue.elem[i] : NULL;
+
+    // The next source PTS completes a deferred field, regardless of its scan type.
+    if (prev && prev->defer_second_field) {
+        struct entry *prev2 = pl_zalloc_ptr(NULL, prev2);
+        pl_rc_init(&prev2->rc);
+        prev2->pts = (prev->pts + entry->pts) / 2;
+        prev2->field = pl_field_other(prev->field);
+        prev2->primary = entry_ref(prev);
+        if (prev->prev)
+            prev2->prev = entry_ref(prev->prev);
+        prev2->signature = p->signature++;
+        PL_ARRAY_INSERT_AT(p, p->queue, i, prev2);
+        PL_TRACE(p, "Added deferred second field id %"PRIu64" with "
+                 " PTS %f for previous frame with PTS %f",
+                 prev2->signature, prev2->pts, prev->pts);
+
+        prev->defer_second_field = false;
+        prev = prev2;
+        i++;
+    }
+
+    struct entry *entry2 = NULL;
+    if (interlaced) {
+        entry->field = src->first_field;
+        if (next || src->duration || p->fps.estimate) {
+            entry2 = pl_zalloc_ptr(NULL, entry2);
+            pl_rc_init(&entry2->rc);
+            if (next) {
+                entry2->pts = (entry->pts + next->pts) / 2;
             } else {
-                // Interlaced
-                struct entry *prev = i > 0 ? p->queue.elem[i - 1] : NULL;
-                struct entry *next = i < p->queue.num ? p->queue.elem[i] : NULL;
-                if (prev && prev->defer_second_field) {
-                    struct entry *prev2 = pl_zalloc_ptr(NULL, prev2);
-                    pl_rc_init(&prev2->rc);
-                    prev2->pts = (prev->pts + entry->pts) / 2;
-                    prev2->field = pl_field_other(prev->field);
-                    prev2->primary = entry_ref(prev);
-                    prev2->signature = p->signature++;
-                    PL_ARRAY_INSERT_AT(p, p->queue, i, prev2);
-                    PL_TRACE(p, "Added deferred second field id %"PRIu64" with "
-                             " PTS %f for previous frame with PTS %f",
-                             prev2->signature, prev2->pts, prev->pts);
+                double offset = src->duration ? src->duration / 2 : p->fps.estimate;
+                entry2->pts = entry->pts + offset;
+            }
+            entry2->field = pl_field_other(entry->field);
+            entry2->primary = entry_ref(entry);
+            entry2->signature = p->signature++;
+            PL_TRACE(p, "Added second field id %"PRIu64" with PTS %f",
+                     entry2->signature, entry2->pts);
+        } else {
+            PL_DEBUG(p, "Frame with PTS %f specified as interlaced, but "
+                     "no FPS information known yet! Deferring insertion "
+                     "of second field.", src->pts);
+            entry->defer_second_field = true;
+        }
+    }
 
-                    prev->defer_second_field = false;
-                    prev = prev2;
-                    i++;
-                }
-
-                struct entry *entry2 = pl_zalloc_ptr(NULL, entry2);
-                pl_rc_init(&entry2->rc);
-                entry->field = src->first_field;
-                if (next) {
-                    entry2->pts = (entry->pts + next->pts) / 2;
-                } else if (src->duration) {
-                    entry2->pts = entry->pts + src->duration / 2;
-                } else if (p->fps.estimate) {
-                    entry2->pts = entry->pts + p->fps.estimate;
-                } else {
-                    PL_DEBUG(p, "Frame with PTS %f specified as interlaced, but "
-                             "no FPS information known yet! Deferring insertion "
-                             "of second field.", src->pts);
-                    entry->defer_second_field = true;
-                    PL_ARRAY_INSERT_AT(p, p->queue, i, entry);
-                    pl_free(entry2);
-                    break;
-                }
-
-                entry2->field = pl_field_other(entry->field);
-                entry2->primary = entry_ref(entry);
-                entry2->signature = p->signature++;
-
-                PL_TRACE(p, "Added second field id %"PRIu64" with PTS %f",
-                         entry2->signature, entry2->pts);
-
-                // Link previous/next frames
-                if (prev) {
-                    entry->prev = entry_ref(PL_DEF(prev->primary, prev));
-                    entry2->prev = entry_ref(PL_DEF(prev->primary, prev));
-                    // Retroactively re-link the previous frames that should
-                    // be referencing this frame
-                    for (int j = i - 1; j >= 0; --j) {
-                        struct entry *e = p->queue.elem[j];
-                        if (e != prev && e != prev->primary)
-                            break;
-                        entry_deref(p, &e->next, true);
-                        e->next = entry_ref(entry);
-                        if (e->dirty) { // reset signature to signal change
-                            e->signature = p->signature++;
-                            e->dirty = false;
-                        }
-                    }
-                }
-
-                if (next) {
-                    entry->next = entry_ref(PL_DEF(next->primary, next));
-                    entry2->next = entry_ref(PL_DEF(next->primary, next));
-                    for (int j = i; j < p->queue.num; j++) {
-                        struct entry *e = p->queue.elem[j];
-                        if (e != next && e != next->primary)
-                            break;
-                        entry_deref(p, &e->prev, true);
-                        e->prev = entry_ref(entry);
-                        if (e->dirty) {
-                            e->signature = p->signature++;
-                            e->dirty = false;
-                        }
-                    }
-                }
-
-                PL_ARRAY_INSERT_AT(p, p->queue, i, entry);
-                PL_ARRAY_INSERT_AT(p, p->queue, i+1, entry2);
+    // Both fields reference their adjacent source frames, including progressive ones.
+    if (prev && (interlaced || prev->field)) {
+        if (interlaced)
+            entry->prev = entry_ref(PL_DEF(prev->primary, prev));
+        if (entry2)
+            entry2->prev = entry_ref(entry->prev);
+        for (int j = i - 1; j >= 0; --j) {
+            struct entry *e = p->queue.elem[j];
+            if (e != prev && e != prev->primary)
                 break;
+            entry_deref(p, &e->next, true);
+            e->next = entry_ref(entry);
+            if (e->dirty) { // reset signature to signal change
+                e->signature = p->signature++;
+                e->dirty = false;
             }
         }
     }
 
-    p->want_frame = false;
+    if (next && (interlaced || next->field)) {
+        if (interlaced)
+            entry->next = entry_ref(PL_DEF(next->primary, next));
+        if (entry2)
+            entry2->next = entry_ref(entry->next);
+        for (int j = i; j < p->queue.num; j++) {
+            struct entry *e = p->queue.elem[j];
+            if (e != next && e->primary != next)
+                break;
+            entry_deref(p, &e->prev, true);
+            e->prev = entry_ref(entry);
+            if (e->dirty) {
+                e->signature = p->signature++;
+                e->dirty = false;
+            }
+        }
+    }
+
+    PL_ARRAY_INSERT_AT(p, p->queue, i, entry);
+    if (entry2)
+        PL_ARRAY_INSERT_AT(p, p->queue, i+1, entry2);
+
+    if (p->status == PL_QUEUE_MORE)
+        p->status = PL_QUEUE_OK;
 }
 
 void pl_queue_push(pl_queue p, const struct pl_source_frame *frame)
 {
     pl_mutex_lock(&p->lock_weak);
     queue_push(p, frame);
+    pl_mutex_unlock(&p->lock_weak);
+}
+
+enum pl_queue_status pl_queue_get_status(pl_queue p)
+{
+    pl_mutex_lock(&p->lock_weak);
+    enum pl_queue_status status = p->status;
+    pl_mutex_unlock(&p->lock_weak);
+    return status;
+}
+
+void pl_queue_set_status(pl_queue p, enum pl_queue_status status)
+{
+    pl_mutex_lock(&p->lock_weak);
+    if (status == p->status) {
+        pl_mutex_unlock(&p->lock_weak);
+        return;
+    }
+
+    switch (status) {
+    case PL_QUEUE_OK:
+    case PL_QUEUE_MORE:
+    case PL_QUEUE_ERR:
+        p->status = status;
+        break;
+    case PL_QUEUE_EOF:
+        queue_push(p, NULL);
+        break;
+    }
+
+    pl_cond_broadcast(&p->wakeup);
     pl_mutex_unlock(&p->lock_weak);
 }
 
@@ -444,7 +513,7 @@ static inline bool entry_mapped(struct entry *entry)
 
 static bool queue_has_room(pl_queue p)
 {
-    if (p->want_frame)
+    if (p->status == PL_QUEUE_MORE)
         return true;
 
     int wanted_frames = PREFETCH_FRAMES;
@@ -466,10 +535,13 @@ bool pl_queue_push_block(pl_queue p, uint64_t timeout,
                          const struct pl_source_frame *frame)
 {
     pl_mutex_lock(&p->lock_weak);
-    if (!timeout || !frame || p->eof)
+    if (!timeout || !frame || p->status == PL_QUEUE_EOF ||
+        p->status == PL_QUEUE_ERR)
         goto skip_blocking;
 
-    while (!queue_has_room(p) && !p->eof) {
+    while (!queue_has_room(p) && p->status != PL_QUEUE_EOF &&
+           p->status != PL_QUEUE_ERR)
+    {
         if (pl_cond_timedwait(&p->wakeup, &p->lock_weak, timeout) == ETIMEDOUT) {
             pl_mutex_unlock(&p->lock_weak);
             return false;
@@ -489,9 +561,9 @@ static void report_estimates(pl_queue p)
         if (p->reported_fps && p->reported_vps) {
             // Only re-report the estimates if they've changed considerably
             // from the previously reported values
-            static const float report_delta = 0.3f;
-            float delta_fps = delta(p->reported_fps, p->fps.estimate);
-            float delta_vps = delta(p->reported_vps, p->vps.estimate);
+            static const double report_delta = 0.3;
+            double delta_fps = delta(p->reported_fps, p->fps.estimate);
+            double delta_vps = delta(p->reported_vps, p->vps.estimate);
             if (delta_fps < report_delta && delta_vps < report_delta)
                 return;
         }
@@ -507,22 +579,22 @@ static void report_estimates(pl_queue p)
 // note: may add more than one frame, since it releases the lock
 static enum pl_queue_status get_frame(pl_queue p, const struct pl_queue_params *params)
 {
-    if (p->eof)
-        return PL_QUEUE_EOF;
+    if (p->status == PL_QUEUE_EOF || p->status == PL_QUEUE_ERR)
+        return p->status;
 
     if (!params->get_frame) {
         if (!params->timeout)
             return PL_QUEUE_MORE;
 
-        p->want_frame = true;
+        p->status = PL_QUEUE_MORE;
         pl_cond_signal(&p->wakeup);
 
-        while (p->want_frame) {
+        while (p->status == PL_QUEUE_MORE) {
             if (pl_cond_timedwait(&p->wakeup, &p->lock_weak, params->timeout) == ETIMEDOUT)
                 return PL_QUEUE_MORE;
         }
 
-        return p->eof ? PL_QUEUE_EOF : PL_QUEUE_OK;
+        return p->status;
     }
 
     // Don't hold the weak mutex while calling into `get_frame`, to allow
@@ -590,7 +662,7 @@ static bool map_entry(pl_queue p, struct entry *entry)
 static bool entry_complete(pl_queue p, struct entry *entry)
 {
     pl_assert(!(entry->next && entry->defer_second_field));
-    return entry->field ? (entry->next || p->eof) : true;
+    return entry->field ? (entry->next || p->status == PL_QUEUE_EOF) : true;
 }
 
 // Advance the queue as needed to make sure idx 0 is the last frame before
@@ -644,7 +716,7 @@ retry: ;
     }
 
 done:
-    if (p->eof && p->queue.num == 1) {
+    if (p->status == PL_QUEUE_EOF && p->queue.num == 1) {
         if (p->queue.elem[0]->pts == 0.0 || !p->fps.estimate) {
             // If the last frame has PTS 0.0, or we have no FPS estimate, then
             // this is probably a single-frame file, in which case we want to
@@ -655,7 +727,7 @@ done:
 
         // Last frame is held for an extra `p->fps.estimate` duration,
         // afterwards this function just returns EOF.
-        if (pts < p->queue.elem[0]->pts + p->fps.estimate) {
+        if (pts + PTS_EPS < p->queue.elem[0]->pts + p->fps.estimate) {
             ret = PL_QUEUE_OK;
         } else {
             entry_cull(p, p->queue.elem[0], true);
@@ -759,7 +831,7 @@ static enum pl_queue_status oversample(pl_queue p, struct pl_frame_mix *mix,
     }
 
     if (!mix)
-        return PL_QUEUE_OK;
+        return ret;
 
     // Can't oversample with only a single frame, fall back to point sampling
     if (p->queue.num < 2 || p->queue.elem[0]->pts > params->pts) {
@@ -777,7 +849,7 @@ static enum pl_queue_status oversample(pl_queue p, struct pl_frame_mix *mix,
     for (int i = 0; i < 2; i++) {
         if (!map_entry(p, entries[i]))
             return PL_QUEUE_ERR;
-        float ts = (entries[i]->pts - params->pts) / p->fps.estimate;
+        double ts = (entries[i]->pts - params->pts) / p->fps.estimate;
         PL_ARRAY_APPEND(p, p->tmp_sig, entries[i]->signature);
         PL_ARRAY_APPEND(p, p->tmp_frame, &entries[i]->frame);
         PL_ARRAY_APPEND(p, p->tmp_ts, ts);
@@ -810,8 +882,10 @@ static enum pl_queue_status interpolate(pl_queue p, struct pl_frame_mix *mix,
 
     // Silently disable interpolation if the ratio dips lower than the
     // configured threshold
-    float ratio = fabs(p->fps.estimate / p->vps.estimate - 1.0);
-    if (ratio <= params->interpolation_threshold) {
+    double ratio = fabs(p->fps.estimate / p->vps.estimate - 1.0);
+    if (params->interpolation_threshold < 0.0) {
+        p->threshold_frames = 0;
+    } else if (ratio <= params->interpolation_threshold) {
         if (!p->threshold_frames) {
             PL_INFO(p, "Detected fps ratio %.4f below threshold %.4f, "
                     "disabling interpolation",
@@ -838,7 +912,7 @@ static enum pl_queue_status interpolate(pl_queue p, struct pl_frame_mix *mix,
         return oversample(p, mix, params);
 
     pl_assert(p->fps.estimate && p->vps.estimate);
-    float radius = params->radius * fmaxf(1.0f, p->vps.estimate / p->fps.estimate);
+    double radius = params->radius * fmax(1.0, p->vps.estimate / p->fps.estimate);
     double min_pts = params->pts - radius * p->fps.estimate,
            max_pts = params->pts + radius * p->fps.estimate;
 
@@ -871,7 +945,8 @@ static enum pl_queue_status interpolate(pl_queue p, struct pl_frame_mix *mix,
             // Don't forward EOF until we've held the last frame for the
             // desired ZOH hold duration
             double last_pts = p->queue.elem[p->queue.num - 1]->pts;
-            if (last_pts && params->pts >= last_pts + p->fps.estimate)
+            bool still_frame = p->total_fields <= 1;
+            if (params->pts + PTS_EPS >= last_pts + p->fps.estimate && !still_frame)
                 return ret;
             ret = PL_QUEUE_OK;
             goto done;
@@ -899,7 +974,7 @@ static enum pl_queue_status interpolate(pl_queue p, struct pl_frame_mix *mix,
 done: ;
 
     if (!mix)
-        return PL_QUEUE_OK;
+        return ret;
 
     // Construct a mix object representing the current queue state, starting at
     // the last frame before `min_pts` to make sure there's a fallback frame
@@ -911,7 +986,7 @@ done: ;
             break;
         if (!map_entry(p, entry))
             return PL_QUEUE_ERR;
-        float ts = (entry->pts - params->pts) / p->fps.estimate;
+        double ts = (entry->pts - params->pts) / p->fps.estimate;
         PL_ARRAY_APPEND(p, p->tmp_sig, entry->signature);
         PL_ARRAY_APPEND(p, p->tmp_frame, &entry->frame);
         PL_ARRAY_APPEND(p, p->tmp_ts, ts);
@@ -973,7 +1048,7 @@ enum pl_queue_status pl_queue_update(pl_queue p, struct pl_frame_mix *out_mix,
     pl_mutex_lock(&p->lock_weak);
     default_estimate(&p->vps, params->vsync_duration);
 
-    float delta = params->pts - p->prev_pts;
+    double delta = params->pts - p->prev_pts;
     if (delta < 0.0f) {
 
         // This is a backwards PTS jump. This is something we can handle
@@ -1033,8 +1108,8 @@ enum pl_queue_status pl_queue_update(pl_queue p, struct pl_frame_mix *out_mix,
     }
 
     // Ignore unrealistically high or low FPS, common near start of playback
-    static const float max_vsync = 1.0 / MIN_FPS;
-    static const float min_vsync = 1.0 / MAX_FPS;
+    static const double max_vsync = 1.0 / MIN_FPS;
+    static const double min_vsync = 1.0 / MAX_FPS;
     bool estimation_ok = p->vps.estimate > min_vsync && p->vps.estimate < max_vsync;
     enum pl_queue_status ret;
 
@@ -1055,18 +1130,18 @@ enum pl_queue_status pl_queue_update(pl_queue p, struct pl_frame_mix *out_mix,
     return ret;
 }
 
-float pl_queue_estimate_fps(pl_queue p)
+double pl_queue_estimate_fps(pl_queue p)
 {
     pl_mutex_lock(&p->lock_weak);
-    float estimate = p->fps.estimate;
+    double estimate = p->fps.estimate;
     pl_mutex_unlock(&p->lock_weak);
     return estimate ? 1.0f / estimate : 0.0f;
 }
 
-float pl_queue_estimate_vps(pl_queue p)
+double pl_queue_estimate_vps(pl_queue p)
 {
     pl_mutex_lock(&p->lock_weak);
-    float estimate = p->vps.estimate;
+    double estimate = p->vps.estimate;
     pl_mutex_unlock(&p->lock_weak);
     return estimate ? 1.0f / estimate : 0.0f;
 }
@@ -1091,8 +1166,11 @@ bool pl_queue_peek(pl_queue p, int idx, struct pl_source_frame *out)
 {
     pl_mutex_lock(&p->lock_weak);
     bool ok = idx >= 0 && idx < p->queue.num;
-    if (ok)
-        *out = p->queue.elem[idx]->src;
+    if (ok) {
+        const struct entry *entry = p->queue.elem[idx];
+        *out = PL_DEF(entry->primary, entry)->src;
+        out->pts = entry->pts;
+    }
     pl_mutex_unlock(&p->lock_weak);
     return ok;
 }

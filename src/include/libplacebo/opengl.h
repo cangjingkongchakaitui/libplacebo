@@ -150,6 +150,12 @@ struct pl_opengl_swapchain_params {
     // even 1 can reduce latency (at the cost of throughput).
     int max_swapchain_depth;
 
+    // Called when the output colorspace changes. The implementation should
+    // recreate its surface with the given EGL surface attributes, terminated
+    // by EGL_NONE (or NULL for the default), and make it current. Return
+    // false on failure. Optional, EGL only.
+    bool (*recreate_surface)(void *priv, const int32_t *attribs);
+
     // Arbitrary user pointer that gets passed to `swap_buffers` etc.
     void *priv;
 };
@@ -201,6 +207,11 @@ struct pl_opengl_wrap_params {
 
     // The texture's GLint sized internal format (e.g. GL_RGBA16F). Required.
     int iformat;
+
+    // Sample a YUV GL_TEXTURE_EXTERNAL_OES without driver color conversion.
+    // Requires OpenGL ES 3.0, GL_OES_EGL_image_external and GL_EXT_YUV_target.
+    // The sampled components are returned as Y, U and V in R, G and B.
+    bool external_yuv;
 };
 
 #define pl_opengl_wrap_params(...) (&(struct pl_opengl_wrap_params) { __VA_ARGS__ })

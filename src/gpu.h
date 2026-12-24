@@ -74,6 +74,7 @@ struct pl_gpu_fns {
     GPU_PFN(gpu_flush); // optional
     GPU_PFN(gpu_finish);
     GPU_PFN(gpu_is_failed); // optional
+    __typeof__(pl_pass_run) *pass_run_deferred; // optional
 };
 #undef GPU_PFN
 
@@ -96,6 +97,9 @@ static inline bool pl_gpu_supports_interop(pl_gpu gpu)
 // Returns the GPU-internal `pl_dispatch` and `pl_cache` objects.
 pl_dispatch pl_gpu_dispatch(pl_gpu gpu);
 pl_cache pl_gpu_cache(pl_gpu gpu);
+
+// Whether a texture created with `a` can stand in for one created with `b`.
+bool pl_tex_params_superset(struct pl_tex_params a, struct pl_tex_params b);
 
 // GPU-internal helpers: these should not be used outside of GPU implementations
 
@@ -164,6 +168,8 @@ struct pl_buf_copy_swap_params {
 
 bool pl_buf_copy_swap(pl_gpu gpu, const struct pl_buf_copy_swap_params *params);
 
+void pl_pass_run_ex(pl_gpu gpu, const struct pl_pass_run_params *params,
+                    bool defer_submit);
 void pl_pass_run_vbo(pl_gpu gpu, const struct pl_pass_run_params *params);
 
 // Make a deep-copy of the pass params. Note: cached_program etc. are not

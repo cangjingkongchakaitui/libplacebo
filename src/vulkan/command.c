@@ -19,19 +19,23 @@
 #include "utils.h"
 
 // returns VK_SUCCESS (completed), VK_TIMEOUT (not yet completed) or an error
-static VkResult vk_cmd_poll(struct vk_cmd *cmd, uint64_t timeout)
+static VkResult vk_sync_poll(struct vk_ctx *vk, VkFence fence,
+                             pl_vulkan_sem sync, uint64_t timeout)
 {
-    struct vk_ctx *vk = cmd->pool->vk;
-
-    if (cmd->fence)
-        return vk->WaitForFences(vk->dev, 1, &cmd->fence, VK_TRUE, timeout);
+    if (fence)
+        return vk->WaitForFences(vk->dev, 1, &fence, VK_TRUE, timeout);
 
     return vk->WaitSemaphores(vk->dev, &(VkSemaphoreWaitInfo) {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
         .semaphoreCount = 1,
-        .pSemaphores = &cmd->sync.sem,
-        .pValues = &cmd->sync.value,
+        .pSemaphores = &sync.sem,
+        .pValues = &sync.value,
     }, timeout);
+}
+
+static VkResult vk_cmd_poll(struct vk_cmd *cmd, uint64_t timeout)
+{
+    return vk_sync_poll(cmd->pool->vk, cmd->fence, cmd->sync, timeout);
 }
 
 static void flush_callbacks(struct vk_ctx *vk)
@@ -66,7 +70,8 @@ static void vk_cmd_destroy(struct vk_cmd *cmd)
         return;
 
     struct vk_ctx *vk = cmd->pool->vk;
-    vk_cmd_poll(cmd, UINT64_MAX);
+    if (cmd->sync.sem || cmd->fence)
+        vk_cmd_poll(cmd, UINT64_MAX);
     vk_cmd_reset(cmd);
     vk->DestroyFence(vk->dev, cmd->fence, PL_VK_ALLOC);
     vk->FreeCommandBuffers(vk->dev, cmd->pool->pool, 1, &cmd->buf);
@@ -176,7 +181,8 @@ static VkAccessFlags lower_access2(VkAccessFlags2 flags2)
     return flags;
 }
 
-static VkPipelineStageFlags lower_stage2(VkPipelineStageFlags2 flags2)
+static VkPipelineStageFlags lower_stage2(VkPipelineStageFlags2 flags2,
+                                         VkPipelineStageFlags none)
 {
     VkPipelineStageFlags flags = flags2 & VK_PIPELINE_STAGE_FLAG_BITS_MAX_ENUM;
     SET(VK_PIPELINE_STAGE_TRANSFER_BIT,     VK_PIPELINE_STAGE_2_COPY_BIT |
@@ -185,7 +191,7 @@ static VkPipelineStageFlags lower_stage2(VkPipelineStageFlags2 flags2)
                                             VK_PIPELINE_STAGE_2_CLEAR_BIT);
     SET(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
                                             VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT);
-    return flags;
+    return PL_DEF(flags, none);
 }
 
 #undef SET
@@ -202,6 +208,11 @@ void vk_cmd_barrier(struct vk_cmd *cmd, const VkDependencyInfo *info)
     pl_assert(info->memoryBarrierCount == 0);
     pl_assert(info->bufferMemoryBarrierCount + info->imageMemoryBarrierCount == 1);
 
+    // Fallback for when VK_KHR_synchronization2 is not available, where
+    // VK_PIPELINE_STAGE_2_NONE is not allowed.
+    const VkPipelineStageFlags src_none = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    const VkPipelineStageFlags dst_none = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+
     if (info->bufferMemoryBarrierCount) {
 
         const VkBufferMemoryBarrier2 *barr2 = info->pBufferMemoryBarriers;
@@ -217,8 +228,9 @@ void vk_cmd_barrier(struct vk_cmd *cmd, const VkDependencyInfo *info)
             .size                = barr2->size,
         };
 
-        vk->CmdPipelineBarrier(cmd->buf, lower_stage2(barr2->srcStageMask),
-                               lower_stage2(barr2->dstStageMask),
+        vk->CmdPipelineBarrier(cmd->buf,
+                               lower_stage2(barr2->srcStageMask, src_none),
+                               lower_stage2(barr2->dstStageMask, dst_none),
                                info->dependencyFlags,
                                0, NULL, 1, &barr, 0, NULL);
 
@@ -238,8 +250,9 @@ void vk_cmd_barrier(struct vk_cmd *cmd, const VkDependencyInfo *info)
             .subresourceRange    = barr2->subresourceRange,
         };
 
-        vk->CmdPipelineBarrier(cmd->buf, lower_stage2(barr2->srcStageMask),
-                               lower_stage2(barr2->dstStageMask),
+        vk->CmdPipelineBarrier(cmd->buf,
+                               lower_stage2(barr2->srcStageMask, src_none),
+                               lower_stage2(barr2->dstStageMask, dst_none),
                                info->dependencyFlags,
                                0, NULL, 0, NULL, 1, &barr);
     }
@@ -259,15 +272,21 @@ struct vk_sync_scope vk_sem_barrier(struct vk_cmd *cmd, struct vk_sem *sem,
         last = sem->read;
 
     if (last.queue != cmd->queue) {
-        if (!is_write && sem->read.queue == cmd->queue) {
-            // No semaphore needed in this case because the implicit submission
-            // order execution dependencies already transitively imply a wait
-            // for the previous write
+        if (!is_write && sem->read.queue == cmd->queue &&
+            (sem->read.stage & stage) == stage)
+        {
+            // A previous semaphore wait on this queue already covers these stages
+            // and all following accesses in the same stages.
         } else if (last.sync.sem) {
             // Image barrier still needs to depend on this stage for implicit
-            // ordering guarantees to apply properly
-            vk_cmd_dep(cmd, stage, last.sync);
-            last.stage = stage;
+            // ordering guarantees to apply properly. A synchronization point
+            // without any access stage of its own has to wait for all
+            // commands instead, a wait limited to no stage orders nothing
+            VkPipelineStageFlags2 wait_stage = stage;
+            if (wait_stage == VK_PIPELINE_STAGE_2_NONE)
+                wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            vk_cmd_dep(cmd, wait_stage, last.sync);
+            last.stage = wait_stage;
         }
 
         // Last access is on different queue, so no pipeline barrier needed
@@ -403,7 +422,15 @@ struct vk_cmd *vk_cmd_begin(struct vk_cmdpool *pool, pl_debug_tag debug_tag)
 
     struct vk_cmd *cmd = NULL;
     pl_mutex_lock(&vk->lock);
-    if (!PL_ARRAY_POP(pool->cmds, &cmd)) {
+    // Skip commands another thread is still waiting on.
+    for (int i = pool->cmds.num - 1; i >= 0; i--) {
+        if (!pool->cmds.elem[i]->waiters) {
+            cmd = pool->cmds.elem[i];
+            PL_ARRAY_REMOVE_AT(pool->cmds, i);
+            break;
+        }
+    }
+    if (!cmd) {
         cmd = vk_cmd_create(pool);
         if (!cmd) {
             pl_mutex_unlock(&vk->lock);
@@ -458,7 +485,7 @@ static VkResult vk_queue_submit2(struct vk_ctx *vk, VkQueue queue,
 
     for (int i = 0; i < num_deps; i++) {
         deps[i] = info2->pWaitSemaphoreInfos[i].semaphore;
-        masks[i] = lower_stage2(info2->pWaitSemaphoreInfos[i].stageMask);
+        masks[i] = lower_stage2(info2->pWaitSemaphoreInfos[i].stageMask, 0);
         depvals[i] = info2->pWaitSemaphoreInfos[i].value;
     }
     for (int i = 0; i < num_sigs; i++) {
@@ -562,11 +589,17 @@ bool vk_poll_commands(struct vk_ctx *vk, uint64_t timeout)
     while (vk->cmds_pending.num) {
         struct vk_cmd *cmd = vk->cmds_pending.elem[0];
         struct vk_cmdpool *pool = cmd->pool;
+        pl_vulkan_sem sync = cmd->sync;
+        VkFence fence = cmd->fence;
+        cmd->waiters++;
         pl_mutex_unlock(&vk->lock); // don't hold mutex while blocking
-        if (vk_cmd_poll(cmd, timeout) == VK_TIMEOUT)
-            return ret;
+        VkResult res = vk_sync_poll(vk, fence, sync, timeout);
         pl_mutex_lock(&vk->lock);
-        if (!vk->cmds_pending.num || vk->cmds_pending.elem[0] != cmd)
+        cmd->waiters--;
+        if (res == VK_TIMEOUT)
+            break;
+        if (!vk->cmds_pending.num || vk->cmds_pending.elem[0] != cmd ||
+            cmd->sync.value != sync.value)
             continue; // another thread modified this state while blocking
 
         PL_TRACE(vk, "VkSemaphore signalled: 0x%"PRIx64" = %"PRIu64,

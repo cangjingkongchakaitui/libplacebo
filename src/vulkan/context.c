@@ -102,6 +102,12 @@ static const struct vk_ext vk_device_extensions[] = {
             {0}
         },
     }, {
+        .name = VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
+        .funs = (const struct vk_fun[]) {
+            PL_VK_DEV_FUN(GetPastPresentationTimingGOOGLE),
+            {0}
+        },
+    }, {
         .name = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
         .funs = (const struct vk_fun[]) {
             PL_VK_DEV_FUN(CmdPushDescriptorSetKHR),
@@ -155,6 +161,10 @@ static const struct vk_ext vk_device_extensions[] = {
             PL_VK_DEV_FUN(SetHdrMetadataEXT),
             {0}
         },
+#ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
+    }, {
+        .name = VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
+#endif
     }, {
         .name = VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
         .funs = (const struct vk_fun[]) {
@@ -205,10 +215,6 @@ static const struct vk_ext vk_device_extensions[] = {
         .name = VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
     }, {
         .name = VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
-#ifdef VK_KHR_internally_synchronized_queues
-    }, {
-        .name = VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME,
-#endif
     }, {
         .name = VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
         .funs = (const struct vk_fun[]) {
@@ -220,6 +226,7 @@ static const struct vk_ext vk_device_extensions[] = {
 
 // Make sure to keep this in sync with the above!
 const char * const pl_vulkan_recommended_extensions[] = {
+    VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME,
     VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
     VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
     VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
@@ -231,6 +238,9 @@ const char * const pl_vulkan_recommended_extensions[] = {
 #endif
     VK_EXT_PCI_BUS_INFO_EXTENSION_NAME,
     VK_EXT_HDR_METADATA_EXTENSION_NAME,
+#ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
+    VK_KHR_MAINTENANCE_6_EXTENSION_NAME,
+#endif
     VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
 #ifdef VK_KHR_portability_subset
     VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
@@ -246,9 +256,6 @@ const char * const pl_vulkan_recommended_extensions[] = {
     VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
     VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
     VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME,
-#ifdef VK_KHR_internally_synchronized_queues
-    VK_KHR_INTERNALLY_SYNCHRONIZED_QUEUES_EXTENSION_NAME,
-#endif
     VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
 };
 
@@ -262,18 +269,8 @@ static_assert(PL_ARRAY_SIZE(pl_vulkan_recommended_extensions) + 1 ==
               "vk_device_extensions?");
 
 // Recommended features; keep in sync with libavutil vulkan hwcontext
-#ifdef VK_KHR_internally_synchronized_queues
-static const VkPhysicalDeviceInternallySynchronizedQueuesFeaturesKHR synchronized_queues = {
-    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INTERNALLY_SYNCHRONIZED_QUEUES_FEATURES_KHR,
-    .internallySynchronizedQueues = true,
-};
-#endif
-
 static const VkPhysicalDeviceVideoMaintenance2FeaturesKHR video_maintenance2 = {
     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_2_FEATURES_KHR,
-#ifdef VK_KHR_internally_synchronized_queues
-    .pNext = (void *) &synchronized_queues,
-#endif
     .videoMaintenance2 = true,
 };
 
@@ -429,6 +426,7 @@ static const struct vk_fun vk_dev_funs[] = {
     PL_VK_DEV_FUN(CreateQueryPool),
     PL_VK_DEV_FUN(CreateRenderPass),
     PL_VK_DEV_FUN(CreateSampler),
+    PL_VK_DEV_FUN(CreateSamplerYcbcrConversion),
     PL_VK_DEV_FUN(CreateSemaphore),
     PL_VK_DEV_FUN(CreateShaderModule),
     PL_VK_DEV_FUN(DestroyBuffer),
@@ -447,6 +445,7 @@ static const struct vk_fun vk_dev_funs[] = {
     PL_VK_DEV_FUN(DestroyQueryPool),
     PL_VK_DEV_FUN(DestroyRenderPass),
     PL_VK_DEV_FUN(DestroySampler),
+    PL_VK_DEV_FUN(DestroySamplerYcbcrConversion),
     PL_VK_DEV_FUN(DestroySemaphore),
     PL_VK_DEV_FUN(DestroyShaderModule),
     PL_VK_DEV_FUN(DeviceWaitIdle),
@@ -1531,6 +1530,29 @@ static bool finalize_context(struct pl_vulkan_t *pl_vk, int max_glsl_version,
     return true;
 }
 
+static void print_device_props(struct vk_ctx *vk,
+                               const VkPhysicalDeviceIDPropertiesKHR *id_props)
+{
+    const VkPhysicalDeviceProperties *props = &vk->props;
+    const VkPhysicalDeviceDriverProperties *driver_props = &vk->driver_props;
+
+    PL_INFO(vk, "    Device Name: %s", props->deviceName);
+    PL_INFO(vk, "    Device ID: %"PRIx32":%"PRIx32, props->vendorID,
+            props->deviceID);
+    PL_INFO(vk, "    Device UUID: %s", PRINT_UUID(id_props->deviceUUID));
+    PL_INFO(vk, "    Driver version: %"PRIx32, props->driverVersion);
+    PL_INFO(vk, "    API version: %d.%d.%d", PRINTF_VER(props->apiVersion));
+    PL_INFO(vk, "    Driver ID: %s", vk_driver_id_name(driver_props->driverID));
+    PL_INFO(vk, "    Driver name: %s", driver_props->driverName);
+    PL_INFO(vk, "    Driver info: %s", driver_props->driverInfo);
+    PL_INFO(vk, "    Conformance version: %u.%u.%u.%u",
+            driver_props->conformanceVersion.major,
+            driver_props->conformanceVersion.minor,
+            driver_props->conformanceVersion.subminor,
+            driver_props->conformanceVersion.patch);
+    PL_INFO(vk, "    Driver UUID: %s", PRINT_UUID(id_props->driverUUID));
+}
+
 pl_vulkan pl_vulkan_create(pl_log log, const struct pl_vulkan_params *params)
 {
     params = PL_DEF(params, &pl_vulkan_default_params);
@@ -1608,21 +1630,7 @@ pl_vulkan pl_vulkan_create(pl_log log, const struct pl_vulkan_params *params)
     vk->driver_props = driver_props;
 
     PL_INFO(vk, "Vulkan device properties:");
-    PL_INFO(vk, "    Device Name: %s", prop.properties.deviceName);
-    PL_INFO(vk, "    Device ID: %"PRIx32":%"PRIx32, prop.properties.vendorID,
-            prop.properties.deviceID);
-    PL_INFO(vk, "    Device UUID: %s", PRINT_UUID(id_props.deviceUUID));
-    PL_INFO(vk, "    Driver version: %"PRIx32, prop.properties.driverVersion);
-    PL_INFO(vk, "    API version: %d.%d.%d", PRINTF_VER(prop.properties.apiVersion));
-    PL_INFO(vk, "    Driver ID: %s", vk_driver_id_name(driver_props.driverID));
-    PL_INFO(vk, "    Driver name: %s", driver_props.driverName);
-    PL_INFO(vk, "    Driver info: %s", driver_props.driverInfo);
-    PL_INFO(vk, "    Conformance version: %u.%u.%u.%u",
-            driver_props.conformanceVersion.major,
-            driver_props.conformanceVersion.minor,
-            driver_props.conformanceVersion.subminor,
-            driver_props.conformanceVersion.patch);
-    PL_INFO(vk, "    Driver UUID: %s", PRINT_UUID(id_props.driverUUID));
+    print_device_props(vk, &id_props);
 
     // Needed by device_init
     vk->api_ver = prop.properties.apiVersion;
@@ -1681,8 +1689,13 @@ pl_vulkan pl_vulkan_import(pl_log log, const struct pl_vulkan_import_params *par
     for (int i = 0; i < PL_ARRAY_SIZE(vk_inst_funs); i++)
         load_vk_fun(vk, &vk_inst_funs[i]);
 
+    VkPhysicalDeviceDriverProperties driver_props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+    };
+
     VkPhysicalDeviceIDPropertiesKHR id_props = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES_KHR,
+        .pNext = &driver_props,
     };
 
     VkPhysicalDeviceProperties2KHR prop = {
@@ -1693,14 +1706,10 @@ pl_vulkan pl_vulkan_import(pl_log log, const struct pl_vulkan_import_params *par
     pl_assert(vk->GetPhysicalDeviceProperties2);
     vk->GetPhysicalDeviceProperties2(vk->physd, &prop);
     vk->props = prop.properties;
+    vk->driver_props = driver_props;
 
     PL_INFO(vk, "Imported vulkan device properties:");
-    PL_INFO(vk, "    Device Name: %s", prop.properties.deviceName);
-    PL_INFO(vk, "    Device ID: %"PRIx32":%"PRIx32, prop.properties.vendorID,
-            prop.properties.deviceID);
-    PL_INFO(vk, "    Device UUID: %s", PRINT_UUID(id_props.deviceUUID));
-    PL_INFO(vk, "    Driver version: %"PRIx32, prop.properties.driverVersion);
-    PL_INFO(vk, "    API version: %d.%d.%d", PRINTF_VER(prop.properties.apiVersion));
+    print_device_props(vk, &id_props);
 
     vk->api_ver = prop.properties.apiVersion;
     if (params->max_api_version) {
@@ -1731,6 +1740,8 @@ pl_vulkan pl_vulkan_import(pl_log log, const struct pl_vulkan_import_params *par
     // Load all of the optional functions from the extensions enabled
     for (int i = 0; i < PL_ARRAY_SIZE(vk_device_extensions); i++) {
         const struct vk_ext *ext = &vk_device_extensions[i];
+        if (!vk_ext_features_enabled(ext->name, &vk->features))
+            continue;
         uint32_t core_ver = vk_ext_promoted_ver(ext->name);
         if (core_ver && vk->api_ver >= core_ver) {
             for (const struct vk_fun *f = ext->funs; f && f->name; f++)
@@ -1745,6 +1756,9 @@ pl_vulkan pl_vulkan_import(pl_log log, const struct pl_vulkan_import_params *par
             }
         }
     }
+
+    for (int i = 0; i < params->num_extensions; i++)
+        PL_ARRAY_APPEND(vk->alloc, vk->exts, params->extensions[i]);
 
     uint32_t qfnum = 0;
     vk->GetPhysicalDeviceQueueFamilyProperties(vk->physd, &qfnum, NULL);
